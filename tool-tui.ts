@@ -467,7 +467,11 @@ function createEditRenderer(base: ToolRenderers | undefined): ToolRenderers {
 	};
 }
 
-function createShellRenderer(base: ToolRenderers | undefined, shellName: string): ToolRenderers {
+function createShellRenderer(
+	base: ToolRenderers | undefined,
+	shellName: string,
+	showLabel = true,
+): ToolRenderers {
 	return {
 		...base,
 		renderShell: "self",
@@ -478,7 +482,8 @@ function createShellRenderer(base: ToolRenderers | undefined, shellName: string)
 			// Prefer the timeout reported by the result (the actual limit that fired).
 			const timeout = state.timeout ?? asNumber(args?.timeout);
 
-			let text = `${statusIcon(ctx, theme)} ${labelText(shellName, theme, ctx)} ${theme.fg("warning", command)}`;
+			const label = showLabel ? `${labelText(shellName, theme, ctx)} ` : "";
+			let text = `${statusIcon(ctx, theme)} ${label}${theme.fg("warning", command)}`;
 			let keepEnd = "";
 			if (timeout !== undefined) {
 				keepEnd += theme.fg("muted", ` (timeout ${timeout}s)`);
@@ -516,7 +521,8 @@ export default function (pi: ExtensionAPI) {
 			case "edit":
 				return markToolTui(createEditRenderer(base));
 			case "bash":
-				return markToolTui(createShellRenderer(base, "bash"));
+				// no "bash" label: the command itself is the row title (like the screenshot)
+				return markToolTui(createShellRenderer(base, "bash", false));
 			case "powershell":
 				return markToolTui(createShellRenderer(base, "powershell"));
 			default:
