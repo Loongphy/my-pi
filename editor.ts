@@ -61,7 +61,7 @@
  * stays a shell variable. Token boundaries are CJK-friendly too — any non-word
  * character starts a mention, since Chinese is written without spaces, so
  * `用￥coss` completes just like `用 $coss`.
- *
+ * *
  * Bash mode gets the same treatment for its own Shift+1 problem: on a Pinyin
  * IME that key emits `！` (U+FF01, fullwidth exclamation) instead of `!`, so a
  * leading `！` is rewritten to the canonical `!` *in place* — `！ls` behaves
@@ -105,6 +105,15 @@
  * rebuilds it. Rendering is ANSI-aware: tokens keep their highlight even when
  * the editor's inverted cursor sits on a character inside the token.
  *
+ * ── 3. Smart `@directory` aliases ──────────────────────────────────────────
+ * The directories you already work in are remembered from pi's own project
+ * trust store (`~/.pi/agent/trust.json`) and the working directories of recent
+ * sessions (`~/.pi/agent/sessions/*`), so no extra config or cache is needed.
+ * Typing `@powerwin` lists matching directories with their absolute path in
+ * the description; selecting one inserts the full path (quoted when needed)
+ * plus a space. An alias is only active while the token has no path separator,
+ * so ordinary relative/absolute path completion is untouched.
+ *
  * ── 4. Fullscreen selection quoting ────────────────────────────────────────
  * In fullscreen mode pi owns mouse selection (the transcript is not the
  * terminal emulator's scrollback), and a plain drag release only copies — which
@@ -133,12 +142,13 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, type Dirent } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import {
 	CustomEditor,
 	type ExtensionAPI,
+	getAgentDir,
 	type KeybindingsManager,
 	type Theme,
 	type ThemeColor,
@@ -752,6 +762,261 @@ export function buildSkillIndex(cwd: string): Map<string, SkillEntry> {
 }
 
 // ============================================================================
+// Smart `@directory` aliases
+// ============================================================================
+
+/** A directory pi already uses, keyed by its basename in the `@` picker. */
+export interface DirectoryAlias {
+	path: string;
+	name: string;
+	trusted: boolean;
+	/** Number of sessions recorded for this working directory. */
+	sessions: number;
+	/** mtime of the newest session file, used for recency ordering. */
+	lastUsed: number;
+}
+
+/** An autocomplete row that inserts a directory's absolute path. */
+export interface DirectoryAliasItem extends AutocompleteItem {
+	directoryAlias: DirectoryAlias;
+}
+
+/** Compact primary column so the absolute path gets most of the description width. */
+const DIRECTORY_ALIAS_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
+	minPrimaryColumnWidth: 20,
+	maxPrimaryColumnWidth: 20,
+};
+
+const DIRECTORY_ALIAS_TTL_MS = 5 * 60_000;
+const DIRECTORY_ALIAS_LIMIT = 20;
+const SESSION_HEADER_BYTES = 8192;
+
+/** Absolute display path without a trailing separator (root stays `/`). */
+function normalizeAliasPath(path: string): string {
+	const trimmed = path.trim();
+	if (!trimmed) return "";
+	const expanded = trimmed === "~" ? homedir() : trimmed.startsWith("~/") ? join(homedir(), trimmed.slice(2)) : trimmed;
+	const normalized = expanded.replace(/\\/g, "/").replace(/\/+$/, "");
+	return normalized || "/";
+}
+
+/**
+ * Read the `cwd` from a session file's first JSONL record. pi writes a
+ * `{"type":"session","cwd":...}` header before any messages, so only the
+ * first 8 KiB are read instead of the (potentially huge) whole transcript.
+ */
+export function readSessionCwdHeader(path: string): string | undefined {
+	let fd: number | undefined;
+	try {
+		fd = openSync(path, "r");
+		const buffer = Buffer.alloc(SESSION_HEADER_BYTES);
+		const length = readSync(fd, buffer, 0, buffer.length, 0);
+		if (length <= 0) return undefined;
+		const firstLine = buffer
+			.subarray(0, length)
+			.toString("utf8")
+			.replace(/^\uFEFF/, "")
+			.split(/\r?\n/, 1)[0];
+		if (!firstLine) return undefined;
+		const header = JSON.parse(firstLine) as { cwd?: unknown };
+		return typeof header.cwd === "string" && header.cwd.trim() ? header.cwd.trim() : undefined;
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// ignore close errors
+			}
+		}
+	}
+}
+
+function isDirectoryPath(path: string): boolean {
+	try {
+		return statSync(path).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+/** Trusted paths from pi's `trust.json`; false/null decisions are ignored. */
+function readTrustedDirectories(agentDir: string): string[] {
+	try {
+		const parsed = JSON.parse(readFileSync(join(agentDir, "trust.json"), "utf8").replace(/^\uFEFF/, "")) as unknown;
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return [];
+		return Object.entries(parsed)
+			.filter(([, decision]) => decision === true)
+			.map(([path]) => path);
+	} catch {
+		return [];
+	}
+}
+
+function compareDirectoryAliases(a: DirectoryAlias, b: DirectoryAlias): number {
+	if (a.trusted !== b.trusted) return a.trusted ? -1 : 1;
+	if (a.lastUsed !== b.lastUsed) return b.lastUsed - a.lastUsed;
+	if (a.sessions !== b.sessions) return b.sessions - a.sessions;
+	return a.path.localeCompare(b.path);
+}
+
+/**
+ * Discover directory aliases from the two sources pi already maintains:
+ * the project trust store and the session working-directory headers. Trusted
+ * paths come first, then recently/frequently used session directories. Missing
+ * paths are dropped, so removing a project cleans up its alias automatically.
+ */
+export function collectDirectoryAliases(agentDir: string = getAgentDir()): DirectoryAlias[] {
+	const byPath = new Map<string, DirectoryAlias>();
+	const add = (rawPath: string, trusted: boolean, sessions: number, lastUsed: number): void => {
+		const path = normalizeAliasPath(rawPath);
+		if (!path || !isDirectoryPath(path)) return;
+		const existing = byPath.get(path);
+		if (existing) {
+			existing.trusted ||= trusted;
+			existing.sessions = Math.max(existing.sessions, sessions);
+			existing.lastUsed = Math.max(existing.lastUsed, lastUsed);
+			return;
+		}
+		byPath.set(path, {
+			path,
+			name: basename(path) || path,
+			trusted,
+			sessions,
+			lastUsed,
+		});
+	};
+
+	for (const path of readTrustedDirectories(agentDir)) add(path, true, 0, 0);
+
+	const sessionsDir = join(agentDir, "sessions");
+	try {
+		for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
+			let isDir = entry.isDirectory();
+			const dir = join(sessionsDir, entry.name);
+			if (!isDir && entry.isSymbolicLink()) {
+				try {
+					isDir = statSync(dir).isDirectory();
+				} catch {
+					continue;
+				}
+			}
+			if (!isDir) continue;
+
+			let files: string[];
+			try {
+				files = readdirSync(dir)
+					.filter((file) => file.endsWith(".jsonl"))
+					.sort();
+			} catch {
+				continue;
+			}
+			if (files.length === 0) continue;
+
+			const newest = join(dir, files[files.length - 1]!);
+			const cwd = readSessionCwdHeader(newest);
+			if (!cwd) continue;
+			let lastUsed = 0;
+			try {
+				lastUsed = statSync(newest).mtimeMs;
+			} catch {
+				// keep the directory; recency just falls back to 0
+			}
+			add(cwd, false, files.length, lastUsed);
+		}
+	} catch {
+		// sessions dir missing/unreadable — trust paths still work
+	}
+
+	return [...byPath.values()].sort(compareDirectoryAliases);
+}
+
+let directoryAliasCache: { agentDir: string; builtAt: number; entries: DirectoryAlias[] } | undefined;
+
+/** Cached alias discovery, refreshed at most once every five minutes. */
+export function getDirectoryAliases(agentDir: string = getAgentDir()): DirectoryAlias[] {
+	const now = Date.now();
+	if (
+		directoryAliasCache &&
+		directoryAliasCache.agentDir === agentDir &&
+		now - directoryAliasCache.builtAt < DIRECTORY_ALIAS_TTL_MS
+	) {
+		return directoryAliasCache.entries;
+	}
+	const entries = collectDirectoryAliases(agentDir);
+	directoryAliasCache = { agentDir, builtAt: now, entries };
+	return entries;
+}
+
+/** Clear the TTL cache (tests, or a caller that just changed trust/sessions). */
+export function invalidateDirectoryAliasCache(): void {
+	directoryAliasCache = undefined;
+}
+
+/**
+ * Match `@powerwin` against alias basenames, then against the full path.
+ * Path-like input (`@src/`, `@~/...`) is left to pi's own path completion.
+ *
+ * `value` deliberately mirrors the typed token so pi's "best match" selection
+ * keeps an exact alias at the top of the list; `applyCompletion` uses the
+ * attached `directoryAlias` metadata to insert the absolute path instead.
+ */
+export function findDirectoryAliasItems(aliases: DirectoryAlias[], query: string): DirectoryAliasItem[] {
+	const displayQuery = query.replace(/^@/, "");
+	const normalizedQuery = displayQuery.toLowerCase();
+	if (
+		!normalizedQuery ||
+		normalizedQuery.includes("/") ||
+		normalizedQuery.includes("\\") ||
+		normalizedQuery.startsWith("~") ||
+		normalizedQuery.startsWith(".")
+	) {
+		return [];
+	}
+
+	const rank = (alias: DirectoryAlias): number => {
+		const name = alias.name.toLowerCase();
+		if (name === normalizedQuery) return 0;
+		if (name.startsWith(normalizedQuery)) return 1;
+		if (name.includes(normalizedQuery)) return 2;
+		if (alias.path.toLowerCase().includes(normalizedQuery)) return 3;
+		return -1;
+	};
+
+	return aliases
+		.map((alias, index) => ({ alias, rank: rank(alias), index }))
+		.filter((entry) => entry.rank >= 0)
+		.sort((a, b) => a.rank - b.rank || a.index - b.index)
+		.slice(0, DIRECTORY_ALIAS_LIMIT)
+		.map(({ alias }) => {
+			const facts: string[] = [];
+			if (alias.trusted) facts.push("trusted");
+			if (alias.sessions > 0) facts.push(`${alias.sessions} session${alias.sessions === 1 ? "" : "s"}`);
+			return {
+				value: `@${displayQuery}`,
+				label: `${alias.name}/`,
+				description: facts.length > 0 ? `${alias.path} · ${facts.join(" · ")}` : alias.path,
+				directoryAlias: alias,
+			};
+		});
+}
+
+/** Render an absolute directory as an `@` token, quoted when it contains spaces. */
+export function formatAtDirectoryPath(path: string): string {
+	const base = normalizeAliasPath(path);
+	const display = base.endsWith("/") ? base : `${base}/`;
+	return /[\s"'`]|[\u3000-\u303f\uff00-\uffef]/u.test(display) ? `@"${display}"` : `@${display}`;
+}
+
+/** Extract a bare `@alias` token (no path separator) touching the caret. */
+const AT_ALIAS_AT_CARET_RE = /(?:^|[^\w])@([^\s/\\]*)$/u;
+
+export function extractAtAlias(textBeforeCursor: string): string | undefined {
+	return AT_ALIAS_AT_CARET_RE.exec(textBeforeCursor)?.[1];
+}
+
+// ============================================================================
 // `$skill` completion dropdown (codex-style mention picker)
 // ============================================================================
 
@@ -857,37 +1122,77 @@ export function findSkillItems(index: Map<string, SkillEntry>, query: string): A
 }
 
 /**
- * Wrap the built-in autocomplete provider with `$skill` mention completion.
- * `$` is added as a trigger character, so typing `$` at a token boundary (or
- * continuing a `$token`) opens the picker; unknown `$tokens` (e.g. `$HOME` in
- * `!bash` mode) fall through to the wrapped provider, which yields nothing —
- * matching the highlight rule exactly.
+ * Wrap the built-in autocomplete provider with `$skill` mention completion and
+ * smart `@directory` aliases. `$` is added as a trigger character, so typing
+ * `$` at a token boundary (or continuing a `$token`) opens the picker; unknown
+ * `$tokens` (e.g. `$HOME` in `!bash` mode) fall through to the wrapped
+ * provider, which yields nothing — matching the highlight rule exactly.
+ * A bare `@word` first gets aliases for directories pi already uses (trusted
+ * paths + recent session cwds), then the built-in file suggestions. Anything
+ * path-like (`@src/`, `@~/…`) is delegated untouched.
  */
 export function createSkillAutocompleteProvider(
 	current: AutocompleteProvider,
 	index: Map<string, SkillEntry>,
+	aliasProvider: () => DirectoryAlias[] = getDirectoryAliases,
 ): AutocompleteProvider {
 	return {
-		// `$` plus the `￥` input alias, so a Chinese IME's Shift+4 triggers exactly
-		// like the ASCII sigil (pi accepts any single-code-unit character).
-		triggerCharacters: [...MENTION_SIGILS],
+		// Preserve every trigger the wrapped provider registered, plus `$` and the
+		// `￥` input alias (a Chinese IME's Shift+4). @/`/` are editor defaults.
+		triggerCharacters: [...new Set([...MENTION_SIGILS, ...(current.triggerCharacters ?? [])])],
 
 		async getSuggestions(lines, cursorLine, cursorCol, options) {
 			const currentLine = lines[cursorLine] ?? "";
-			const token = extractSkillToken(currentLine.slice(0, cursorCol));
-			if (token === undefined) {
+			const textBeforeCursor = currentLine.slice(0, cursorCol);
+			const token = extractSkillToken(textBeforeCursor);
+			if (token !== undefined) {
+				const items = findSkillItems(index, token.slice(1));
+				if (items.length === 0) {
+					return current.getSuggestions(lines, cursorLine, cursorCol, options);
+				}
+				return { items, prefix: token };
+			}
+
+			const atAlias = extractAtAlias(textBeforeCursor);
+			if (atAlias === undefined) {
 				return current.getSuggestions(lines, cursorLine, cursorCol, options);
 			}
 
-			const items = findSkillItems(index, token.slice(1));
-			if (items.length === 0) {
-				return current.getSuggestions(lines, cursorLine, cursorCol, options);
-			}
-
-			return { items, prefix: token };
+			// Keep pi's normal file completion alongside the aliases. A directory
+			// that is already a built-in suggestion needs no absolute duplicate.
+			const suggestions = await current.getSuggestions(lines, cursorLine, cursorCol, options);
+			const aliases = findDirectoryAliasItems(aliasProvider(), atAlias);
+			if (aliases.length === 0) return suggestions;
+			const builtInNames = new Set(
+				(suggestions?.items ?? [])
+					.filter((item) => item.label.endsWith("/"))
+					.map((item) => item.label.slice(0, -1).toLowerCase()),
+			);
+			const uniqueAliases = aliases.filter((item) => !builtInNames.has(item.label.slice(0, -1).toLowerCase()));
+			if (uniqueAliases.length === 0) return suggestions;
+			return {
+				items: [...uniqueAliases, ...(suggestions?.items ?? [])],
+				prefix: `@${atAlias}`,
+			};
 		},
 
 		applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+			const directoryAlias = (item as Partial<DirectoryAliasItem>).directoryAlias;
+			if (directoryAlias && prefix.startsWith("@")) {
+				const currentLine = lines[cursorLine] ?? "";
+				const beforePrefix = currentLine.slice(0, cursorCol - prefix.length);
+				const afterCursor = currentLine.slice(cursorCol);
+				const separator = afterCursor.length === 0 || !/^\s/.test(afterCursor) ? " " : "";
+				const insertion = `${formatAtDirectoryPath(directoryAlias.path)}${separator}`;
+				const newLines = [...lines];
+				newLines[cursorLine] = `${beforePrefix}${insertion}${afterCursor}`;
+				return {
+					lines: newLines,
+					cursorLine,
+					cursorCol: beforePrefix.length + insertion.length,
+				};
+			}
+
 			if (startsWithMentionSigil(prefix)) {
 				// Replace the token span with the selected mention (no trailing
 				// space, so mid-sentence insertion stays clean). `item.value` is
@@ -1357,6 +1662,15 @@ export class CodexComposer extends CustomEditor {
 			if (startsWithMentionSigil(prefix)) {
 				const editor = this as unknown as { theme: EditorTheme; autocompleteMaxVisible: number };
 				return new SelectList(items, editor.autocompleteMaxVisible, editor.theme.selectList, SKILL_SELECT_LIST_LAYOUT);
+			}
+			if (prefix.startsWith("@") && items.some((item) => (item as Partial<DirectoryAliasItem>).directoryAlias)) {
+				const editor = this as unknown as { theme: EditorTheme; autocompleteMaxVisible: number };
+				return new SelectList(
+					items,
+					editor.autocompleteMaxVisible,
+					editor.theme.selectList,
+					DIRECTORY_ALIAS_SELECT_LIST_LAYOUT,
+				);
 			}
 			return baseCreateAutocompleteList.call(this, prefix, items);
 		};
@@ -1868,6 +2182,9 @@ export default function (pi: ExtensionAPI) {
 		// `$skill` mention picker: stack on top of pi's built-in autocomplete
 		// provider, so `@` file attachments, `/` commands and path completion
 		// keep working. `$` becomes a trigger character for skills only.
+		// Warm the alias cache once at startup instead of paying the session-dir
+		// scan on the first `@` keystroke. Refreshed lazily on the TTL below.
+		getDirectoryAliases();
 		ctx.ui.addAutocompleteProvider((current) => createSkillAutocompleteProvider(current, skillIndex));
 	});
 }
