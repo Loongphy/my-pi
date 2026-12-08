@@ -114,7 +114,17 @@ The `tool_call` hook covers nested calls from codemode and subagents; `!command`
 
 ## request-logger.ts
 
-Logs every provider request to `~/.pi/agent/requests/<session>.request.log` — HTTP status, headers, token counts, model info and the complete decoded body (including gzip payloads), with sensitive query parameters and auth headers sanitized.
+Logs every provider request to `~/.pi/agent/requests/<session>/requests-<session>.log` — HTTP status, headers, token counts, model info and a **redacted** request body (message text, tool arguments, images and opaque encrypted payloads such as `bodyBase64` are replaced by their sizes), with sensitive query parameters and auth headers sanitized.
+
+Request bodies are the whole conversation, so they reach tens of megabytes once a few screenshots are in context. The logger therefore bounds its own cost: entries are written asynchronously (never blocking the TUI), bodies above the parse limit are not decoded/parsed at all, the redacted body is truncated, and a session log rotates at the size limit. Logs that already grew large can be deleted freely.
+
+| Env var | Default | Description |
+|---------|---------|-------------|
+| `PI_REQUEST_LOG_MAX_BODY_CHARS` | `32768` | Redacted body kept per request |
+| `PI_REQUEST_LOG_MAX_PARSE_MB` | `2` | Bodies above this are not decoded/parsed (size only) |
+| `PI_REQUEST_LOG_MAX_ENTRY_CHARS` | `262144` | Hard cap for one log entry |
+| `PI_REQUEST_LOG_MAX_MB` | `32` | Rotate the session log at this size (keeps one `.1` generation) |
+| `PI_REQUEST_LOG_DEBUG` | unset | `1` adds a lifecycle/stall timeline to the log |
 
 ---
 

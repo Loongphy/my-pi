@@ -1,4 +1,5 @@
-import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
@@ -35,6 +36,30 @@ const REQUESTS_DIR = resolve(homedir(), ".pi", "agent", "requests");
 // and only fires while a provider request is in flight.
 const DEBUG = process.env.REQUEST_LOG_DEBUG === "1" || process.env.PI_REQUEST_LOG_DEBUG === "1";
 const STALL_WARN_S = Math.max(5, Number(process.env.REQUEST_LOG_STALL_S ?? 30) || 30);
+
+// --- Log size / cost bounds ------------------------------------------------
+//
+// A provider request body is the whole conversation: with a handful of
+// screenshots it reaches 10-20 MB (base64 images, and for encrypted providers
+// an opaque `bodyBase64` of the same size). The log used to pretty-print that
+// body and append it synchronously on the TUI thread, so every request stalled
+// the UI for hundreds of ms and one session's log grew past 1.5 GB. Every
+// bound below is env-tunable:
+//
+//   PI_REQUEST_LOG_MAX_BODY_CHARS  redacted body kept per request (32 KB)
+//   PI_REQUEST_LOG_MAX_PARSE_MB    bodies above this are not JSON-parsed (2 MB)
+//   PI_REQUEST_LOG_MAX_ENTRY_CHARS hard cap for one log entry (256 KB)
+//   PI_REQUEST_LOG_MAX_MB          rotate the session log at this size (32 MB)
+const bodyLimit = Number(process.env.PI_REQUEST_LOG_MAX_BODY_CHARS);
+const MAX_LOG_BODY_CHARS = Number.isFinite(bodyLimit) && bodyLimit > 0 ? Math.floor(bodyLimit) : 32 * 1024;
+const parseLimitMb = Number(process.env.PI_REQUEST_LOG_MAX_PARSE_MB);
+const MAX_PARSE_BODY_CHARS =
+  (Number.isFinite(parseLimitMb) && parseLimitMb > 0 ? parseLimitMb : 2) * 1024 * 1024;
+const entryLimit = Number(process.env.PI_REQUEST_LOG_MAX_ENTRY_CHARS);
+const MAX_LOG_ENTRY_CHARS = Number.isFinite(entryLimit) && entryLimit > 0 ? Math.floor(entryLimit) : 256 * 1024;
+const maxLogMb = Number(process.env.PI_REQUEST_LOG_MAX_MB);
+const MAX_LOG_FILE_BYTES =
+  (Number.isFinite(maxLogMb) && maxLogMb > 0 ? maxLogMb : 32) * 1024 * 1024;
 
 // Per-session log file (set on session_start)
 let currentLogFile = "";
@@ -185,6 +210,46 @@ function decodeProviderBody(
 // ============================================================
 // Redaction: strip dialogue content, keep structure/sizes
 // ============================================================
+/**
+ * Keys whose string value is an opaque payload rather than dialogue: request
+ * bodies (the encrypted `bodyBase64` a provider sidecar sends), inline images,
+ * signatures. Redacted by key even when the value is small, because the bytes
+ * are useful to nobody and can be megabytes.
+ */
+const OPAQUE_STRING_KEYS = new Set([
+  "bodybase64",
+  "body_base64",
+  "base64",
+  "body",
+  "data",
+  "raw",
+  "rawbody",
+  "raw_body",
+  "ciphertext",
+  "signature",
+]);
+/** Header names whose value must never reach the log (nested header arrays too). */
+const SENSITIVE_HEADER_NAMES = new Set([
+  "authorization",
+  "api-key",
+  "x-api-key",
+  "cookie",
+  "set-cookie",
+  "x-security-token",
+  "x-sidecar-token",
+]);
+/** Any other string longer than this is replaced by its length. */
+const MAX_LOGGED_STRING_CHARS = 2048;
+
+/** Redact one string value of a generic JSON body (never returns the value). */
+function redactLeafString(key: string, value: string): string {
+  const lk = key.toLowerCase();
+  if (OPAQUE_STRING_KEYS.has(lk) || value.length > MAX_LOGGED_STRING_CHARS) {
+    return `[REDACTED ${lk || "value"} len=${value.length}]`;
+  }
+  return value;
+}
+
 function redactMessage(m: any): any {
   if (!m || typeof m !== "object") return m;
   const role = m.role;
@@ -265,7 +330,21 @@ function redactGenericMessage(m: any): any {
 function redactGeneric(obj: any, depth = 0): any {
   if (depth > 4) return "[REDACTED depth]";
   if (obj === null || typeof obj !== "object") return obj;
-  if (Array.isArray(obj)) return obj.map((v) => redactGeneric(v, depth + 1));
+  if (Array.isArray(obj)) {
+    // Header pairs arrive as [name, value]; redact sensitive ones in place.
+    // (The outer fetch headers already went through `sanitizeHeaders`, but a
+    // sidecar body carries the provider's own header list.)
+    if (
+      obj.length === 2 &&
+      typeof obj[0] === "string" &&
+      typeof obj[1] === "string" &&
+      SENSITIVE_HEADER_NAMES.has(obj[0].toLowerCase())
+    ) {
+      const value = obj[1] as string;
+      return [obj[0], value.length > 12 ? `${value.slice(0, 8)}...${value.slice(-4)}` : "***"];
+    }
+    return obj.map((v) => redactGeneric(v, depth + 1));
+  }
   const out: any = {};
   for (const [k, v] of Object.entries(obj)) {
     const lk = k.toLowerCase();
@@ -273,6 +352,8 @@ function redactGeneric(obj: any, depth = 0): any {
       out[k] = `[REDACTED ${lk} len=${(v as string).length}]`;
     } else if (lk === "content" && Array.isArray(v)) {
       out[k] = `[REDACTED content items=${(v as any[]).length}]`;
+    } else if (typeof v === "string") {
+      out[k] = redactLeafString(k, v);
     } else if (typeof v === "object" && v !== null) {
       out[k] = redactGeneric(v, depth + 1);
     } else {
@@ -294,7 +375,7 @@ function redactPayload(parsed: any): any {
       ctx._meta = { messageCount: ctx.messages.length };
     }
     redacted.context = ctx;
-    redacted._meta = { redacted: true, originalChars: JSON.stringify(parsed).length };
+    redacted._meta = { redacted: true };
     return redacted;
   }
   if (Array.isArray(parsed.messages)) {
@@ -437,12 +518,94 @@ function sanitizeHeaders(headers: Record<string, string>): Record<string, string
   return out;
 }
 
-function appendLog(text: string): void {
+/**
+ * Serialized log writes. Appends used to be `appendFileSync`, which blocked the
+ * TUI thread for every entry — and one provider request can be many megabytes.
+ * Queue them instead and preserve order.
+ */
+let appendQueue: Promise<void> = Promise.resolve();
+let nextSizeCheckAt = 0;
+
+interface QueuedLogLine {
+  file: string;
+  line: string;
+}
+
+/** Entries pushed onto `appendQueue` but not written yet. */
+const queuedLogLines: QueuedLogLine[] = [];
+
+/**
+ * Last-resort flush for a hard exit: async writes still in flight would
+ * otherwise be lost, and the last request before a crash is exactly what the
+ * log is for. `process.on("exit")` may only do synchronous work.
+ */
+function flushQueuedLogLinesSync(): void {
+  if (queuedLogLines.length === 0) return;
+  // `appendFileSync` is fine here: the process is already going away and there
+  // is no TUI left to block.
+  for (const item of queuedLogLines.splice(0)) {
+    try {
+      appendFileSync(item.file, item.line, "utf-8");
+    } catch {
+      /* best effort */
+    }
+  }
+}
+let exitFlushInstalled = false;
+
+/**
+ * Move the session log aside once it reaches `MAX_LOG_FILE_BYTES`, keeping one
+ * previous generation (`<file>.1`). Runs on the write queue, so it never races
+ * an in-flight append.
+ */
+function rotateLogIfNeeded(file: string): void {
+  const now = Date.now();
+  if (now < nextSizeCheckAt) return;
+  nextSizeCheckAt = now + 5000;
   try {
-    const file = getLogFile();
-    const line = text.endsWith("\n") ? text : text + "\n";
-    appendFileSync(file, line, "utf-8");
-  } catch { /* silent */ }
+    if (!existsSync(file) || statSync(file).size < MAX_LOG_FILE_BYTES) return;
+    const rotated = `${file}.1`;
+    rmSync(rotated, { force: true });
+    renameSync(file, rotated);
+  } catch {
+    /* best effort: a failed rotation only leaves the log large */
+  }
+}
+
+function appendLog(text: string): void {
+  let file: string;
+  let line: string;
+  try {
+    file = getLogFile();
+    line = text.endsWith("\n") ? text : text + "\n";
+    if (line.length > MAX_LOG_ENTRY_CHARS) {
+      // Last line of defense: nothing the logger emits should dwarf an entry.
+      const total = fmtBytes(Buffer.byteLength(line, "utf-8"));
+      line = `${line.slice(0, MAX_LOG_ENTRY_CHARS)}\n... (entry truncated by request-logger, ${total} total)\n`;
+    }
+  } catch {
+    return;
+  }
+  if (!exitFlushInstalled) {
+    exitFlushInstalled = true;
+    process.once("exit", flushQueuedLogLinesSync);
+  }
+  queuedLogLines.push({ file, line });
+  appendQueue = appendQueue
+    .then(async () => {
+      const item = queuedLogLines.shift();
+      if (!item) return;
+      rotateLogIfNeeded(item.file);
+      await appendFile(item.file, item.line, "utf-8");
+    })
+    .catch(() => {
+      /* silent: a debug log must never break a request */
+    });
+}
+
+/** Wait for queued log writes (tests, and shutdown). */
+export function flushRequestLog(): Promise<void> {
+  return appendQueue;
 }
 
 /** True if `err` is a user/SDK-initiated fetch abort — skip noisy TUI notifications. */
@@ -953,9 +1116,16 @@ if (typeof _underlyingFetch === "function") {
         const isProviderReq = payload !== null;
 
         let bodySize = 0;
+        // String bodies are measured in UTF-16 code units, which is O(1) and a
+        // lower bound for the UTF-8 byte length. That is enough to decide
+        // whether a body is small enough to decode; measuring 16 MB of UTF-8
+        // exactly would itself be a per-request stall.
+        let bodySizeIsLowerBound = false;
         if (init?.body) {
-          if (typeof init.body === "string") bodySize = Buffer.byteLength(init.body, "utf-8");
-          else if (init.body instanceof ArrayBuffer || ArrayBuffer.isView(init.body)) {
+          if (typeof init.body === "string") {
+            bodySize = init.body.length;
+            bodySizeIsLowerBound = true;
+          } else if (init.body instanceof ArrayBuffer || ArrayBuffer.isView(init.body)) {
             bodySize = (init.body as ArrayBufferView).byteLength || (init.body as ArrayBuffer).byteLength;
           }
         }
@@ -1013,31 +1183,49 @@ if (typeof _underlyingFetch === "function") {
 
           // Build request-body section: REDACTED — strip dialogue, keep counts/sizes.
           let bodySection = "";
-          const rawBody = decodeProviderBody(init?.body, headers);
+          // Decoding a multi-megabyte body (Buffer copy + string round trip) is
+          // itself a TUI-thread stall, so skip it once the sent size is already
+          // over the parse limit. Redaction below only ever needed the size.
+          const skipDecode = bodySize > MAX_PARSE_BODY_CHARS;
+          const rawBody = skipDecode ? null : decodeProviderBody(init?.body, headers);
           if (rawBody) {
             const decodedSize = Buffer.byteLength(rawBody, "utf-8");
             let formatted: string;
             let redactedSize = decodedSize;
             let metaNote = "";
-            try {
-              const parsed = JSON.parse(rawBody);
-              const redacted = redactPayload(parsed);
-              formatted = JSON.stringify(redacted, null, 2);
-              redactedSize = Buffer.byteLength(formatted, "utf-8");
-              const msgCount = (redacted as any)?.context?.messages?.length ?? (redacted as any)?.messages?.length;
-              const toolCount = (redacted as any)?.context?.tools?.length ?? (redacted as any)?.tools?.length;
-              const parts: string[] = [];
-              if (msgCount !== undefined) parts.push(`${msgCount} msgs`);
-              if (toolCount !== undefined) parts.push(`${toolCount} tools`);
-              if (parts.length) metaNote = `, ${parts.join(", ")}`;
-            } catch {
-              formatted = `[REDACTED non-JSON body ${fmtBytes(decodedSize)}]`;
-              redactedSize = Buffer.byteLength(formatted, "utf-8");
+            if (decodedSize > MAX_PARSE_BODY_CHARS) {
+              // Parsing (and then pretty-printing) a multi-megabyte body blocks
+              // the TUI thread for hundreds of ms per request. The payload is
+              // nearly all image/ciphertext bytes, so keep only its size.
+              formatted = `[body not parsed: ${fmtBytes(decodedSize)} exceeds the ${fmtBytes(MAX_PARSE_BODY_CHARS)} parse limit]`;
+              redactedSize = formatted.length;
+              metaNote = ", raise PI_REQUEST_LOG_MAX_PARSE_MB to inspect";
+            } else {
+              try {
+                const parsed = JSON.parse(rawBody);
+                const redacted = redactPayload(parsed);
+                formatted = JSON.stringify(redacted, null, 2);
+                const msgCount = (redacted as any)?.context?.messages?.length ?? (redacted as any)?.messages?.length;
+                const toolCount = (redacted as any)?.context?.tools?.length ?? (redacted as any)?.tools?.length;
+                const parts: string[] = [];
+                if (msgCount !== undefined) parts.push(`${msgCount} msgs`);
+                if (toolCount !== undefined) parts.push(`${toolCount} tools`);
+                if (parts.length) metaNote = `, ${parts.join(", ")}`;
+              } catch {
+                formatted = `[REDACTED non-JSON body ${fmtBytes(decodedSize)}]`;
+              }
             }
+            if (formatted.length > MAX_LOG_BODY_CHARS) {
+              formatted =
+                `${formatted.slice(0, MAX_LOG_BODY_CHARS)}\n... (truncated, ${fmtBytes(Buffer.byteLength(formatted, "utf-8"))} total)`;
+            }
+            redactedSize = Buffer.byteLength(formatted, "utf-8");
             bodySection = `│ body (redacted, ${fmtBytes(decodedSize)} -> ${fmtBytes(redactedSize)}${metaNote}):\n` +
               formatted.split("\n").map((l) => `    ${l}`).join("\n");
           } else if (bodySize > 0) {
-            bodySection = `│ body:\n    body_size                ${fmtBytes(bodySize)}`;
+            const size = `${fmtBytes(bodySize)}${bodySizeIsLowerBound ? "+" : ""}`;
+            const note = skipDecode ? ` (not decoded: over the ${fmtBytes(MAX_PARSE_BODY_CHARS)} parse limit)` : "";
+            bodySection = `│ body:\n    body_size                ${size}${note}`;
           }
 
           const block = [
