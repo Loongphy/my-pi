@@ -34,7 +34,7 @@ import {
   resolveGitDir,
   type GitStatus,
 } from "./git.ts";
-import { TokenSpeedEngine } from "./tps.ts";
+import { TokenSpeedEngine, type ProviderTiming } from "./tps.ts";
 import type { StatusLineConfig } from "./header.ts";
 import {
   buildIdleTitle,
@@ -782,6 +782,14 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_end", async (event, ctx) => {
     state.isWorking = false;
+    // A provider request that failed before producing an assistant message
+    // leaves the engine in its waiting phase; drop it instead of letting the
+    // live TTFT counter run into the retry/backoff window.
+    state.tokenSpeedEngine.cancelWaiting();
+    if (state.ttftTimer) {
+      clearInterval(state.ttftTimer);
+      state.ttftTimer = null;
+    }
     stopTitleAnimation(ctx, state);
     markUnreadIfUnfocused(state);
     ctx.ui.setTitle(buildIdleTitle(pi, state.pendingCount, showUnread(state)));
@@ -883,67 +891,189 @@ export default function (pi: ExtensionAPI) {
   // ── Message lifecycle (token speed tracking + widget updates) ──
 
   /**
-   * Provider-measured turn timing, published as a message diagnostic
-   * (e.g. the devin provider's `devin_timing` entry: ttft_ms / tps).
-   * When present it is more honest than our decode-window estimate for
-   * providers that flush thinking/tool args in one burst.
+   * Provider-measured turn timing, published as a message diagnostic.
+   *
+   * Preferred contract (`pi.timing`):
+   *   details: {
+   *     schema: 1,
+   *     ttft_ms, decode_ms, turn_ms, queue_ms,
+   *     output_tokens, tps, tps_kind: "decode" | "turn",
+   *     complete
+   *   }
+   *
+   * Legacy `devin_timing` / `*_timing` diagnostics are still accepted. Devin's
+   * `tps` is a whole-turn rate, so it must render with the `~` marker instead
+   * of being mistaken for a decode-window rate.
    */
-  const providerTimingOf = (message: { diagnostics?: unknown }): { ttftMs?: number; tps?: number } | undefined => {
+  const finiteTiming = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+
+  const timingKind = (value: unknown): "decode" | "turn" | undefined => {
+    if (value === "decode" || value === "turn") return value;
+    if (value === "whole-turn" || value === "whole_turn") return "turn";
+    return undefined;
+  };
+
+  const providerTimingOf = (message: { diagnostics?: unknown }): ProviderTiming | undefined => {
     if (!Array.isArray(message.diagnostics)) return undefined;
-    let ttftMs: number | undefined;
-    let tps: number | undefined;
-    for (const d of message.diagnostics as Array<{ details?: Record<string, unknown> }>) {
-      const details = d?.details;
+    let modern: ProviderTiming | undefined;
+    let legacy: ProviderTiming | undefined;
+
+    for (const d of message.diagnostics as Array<{ type?: unknown; details?: unknown }>) {
+      if (!d || typeof d.type !== "string") continue;
+      const type = d.type;
+      if (type !== "pi.timing" && type !== "devin_timing" && !type.endsWith("_timing")) continue;
+      const details = d.details;
       if (!details || typeof details !== "object") continue;
-      if (ttftMs === undefined && typeof details.ttft_ms === "number") ttftMs = details.ttft_ms;
-      if (tps === undefined && typeof details.tps === "number") tps = details.tps;
+
+      const fields = details as Record<string, unknown>;
+      const ttftMs = finiteTiming(fields.ttft_ms);
+      const decodeMs = finiteTiming(fields.decode_ms);
+      const turnMs = finiteTiming(fields.turn_ms) ??
+        finiteTiming(fields.total_ms) ??
+        finiteTiming(fields.server_total_ms);
+      const queueMs = finiteTiming(fields.queue_ms) ?? finiteTiming(fields.wait_ms);
+      const outputTokens = finiteTiming(fields.output_tokens);
+      const tps = finiteTiming(fields.tps);
+
+      let kind = timingKind(fields.tps_kind);
+      if (kind === undefined) {
+        if (type === "devin_timing") kind = "turn";
+        else if (tps !== undefined && turnMs !== undefined && decodeMs === undefined) kind = "turn";
+        else if (tps !== undefined) kind = "decode";
+      }
+
+      const timing: ProviderTiming = {
+        ttftMs,
+        tps,
+        tpsKind: kind,
+        decodeMs,
+        turnMs,
+        queueMs,
+        outputTokens,
+        complete: typeof fields.complete === "boolean" ? fields.complete : undefined,
+      };
+
+      if (type === "pi.timing") modern ??= timing;
+      else legacy ??= timing;
     }
-    return ttftMs === undefined && tps === undefined ? undefined : { ttftMs, tps };
+
+    return modern ?? legacy;
+  };
+
+  /** Current text of a content block, used for start/end content that has no delta. */
+  const contentText = (partial: unknown, contentIndex: number, kind: "text" | "thinking" | "toolcall"): string => {
+    const block = (partial as { content?: unknown[] } | undefined)?.content?.[contentIndex] as
+      | { text?: unknown; thinking?: unknown; name?: unknown; arguments?: unknown }
+      | undefined;
+    if (!block) return "";
+    if (kind === "text") return typeof block.text === "string" ? block.text : "";
+    if (kind === "thinking") return typeof block.thinking === "string" ? block.thinking : "";
+    return toolCallText(block);
+  };
+
+  const toolCallText = (toolCall: unknown): string => {
+    if (!toolCall || typeof toolCall !== "object") return "";
+    const call = toolCall as { name?: unknown; arguments?: unknown };
+    const name = typeof call.name === "string" ? call.name : "";
+    let args = "";
+    try {
+      args = JSON.stringify(call.arguments ?? {});
+    } catch {
+      args = "";
+    }
+    return name + args;
+  };
+
+  const stopTtftTimer = () => {
+    if (state.ttftTimer) {
+      clearInterval(state.ttftTimer);
+      state.ttftTimer = null;
+    }
+  };
+
+  const ensureTtftTimer = () => {
+    if (state.ttftTimer) return;
+    state.ttftTimer = setInterval(() => {
+      state.activeTui?.requestRender();
+    }, 250);
   };
 
   pi.on("before_provider_request", async () => {
-    state.tokenSpeedEngine.recordHttpRequest();
+    state.tokenSpeedEngine.beginRequest();
+    // message_start arrives after response headers for built-in providers; the
+    // wait we want to display begins here, so tick from this point as well.
+    ensureTtftTimer();
+  });
+
+  pi.on("after_provider_response", async (event) => {
+    if (event.status >= 200 && event.status < 300) {
+      state.tokenSpeedEngine.recordResponse();
+    }
   });
 
   pi.on("message_start", async (event) => {
     if (event.message?.role === "assistant") {
-      state.tokenSpeedEngine.start();
+      state.tokenSpeedEngine.start((event.message as { timestamp?: number }).timestamp);
 
-      // Start a live TTFT timer that re-renders the status header
-      // while the user waits for the first token to arrive.
-      if (!state.ttftTimer) {
-        state.ttftTimer = setInterval(() => {
-          state.activeTui?.requestRender();
-        }, 500);
-      }
+      // Start a live TTFT timer so the header counts up while the request is
+      // queued or waiting for response headers. message_start is normally too
+      // late for that wait, so beginRequest already entered the waiting phase.
+      ensureTtftTimer();
     }
   });
 
   pi.on("message_update", async (event, ctx) => {
     if (event.message.role !== "assistant") return;
     const ev = (event as any).assistantMessageEvent;
-    if (ev?.type === "text_delta" || ev?.type === "thinking_delta") {
-      state.tokenSpeedEngine.recordToken(ev.delta);
+    if (!ev || typeof ev !== "object") return;
 
-      // First token arrived — TTFT is now frozen, stop the live timer
-      if (state.ttftTimer) {
-        clearInterval(state.ttftTimer);
-        state.ttftTimer = null;
-      }
+    switch (ev.type) {
+      case "text_start":
+        state.tokenSpeedEngine.recordBlockStart("text", ev.contentIndex, contentText(ev.partial, ev.contentIndex, "text"));
+        break;
+      case "text_delta":
+        state.tokenSpeedEngine.recordBlockDelta("text", ev.contentIndex, typeof ev.delta === "string" ? ev.delta : "");
+        break;
+      case "text_end":
+        state.tokenSpeedEngine.recordBlockEnd("text", ev.contentIndex, typeof ev.content === "string" ? ev.content : "");
+        break;
+      case "thinking_start":
+        state.tokenSpeedEngine.recordBlockStart("thinking", ev.contentIndex, contentText(ev.partial, ev.contentIndex, "thinking"));
+        break;
+      case "thinking_delta":
+        state.tokenSpeedEngine.recordBlockDelta("thinking", ev.contentIndex, typeof ev.delta === "string" ? ev.delta : "");
+        break;
+      case "thinking_end":
+        state.tokenSpeedEngine.recordBlockEnd("thinking", ev.contentIndex, typeof ev.content === "string" ? ev.content : "");
+        break;
+      case "toolcall_start":
+        state.tokenSpeedEngine.recordBlockStart("toolcall", ev.contentIndex, contentText(ev.partial, ev.contentIndex, "toolcall"));
+        break;
+      case "toolcall_delta":
+        state.tokenSpeedEngine.recordBlockDelta("toolcall", ev.contentIndex, typeof ev.delta === "string" ? ev.delta : "");
+        break;
+      case "toolcall_end":
+        state.tokenSpeedEngine.recordBlockEnd(
+          "toolcall",
+          ev.contentIndex,
+          toolCallText(ev.toolCall ?? (ev.partial as { content?: unknown[] } | undefined)?.content?.[ev.contentIndex]),
+        );
+        break;
     }
+
+    if (state.tokenSpeedEngine.hasFirstContent) stopTtftTimer();
     debouncedUpdate(ctx);
   });
 
   pi.on("message_end", async (event, ctx) => {
     if (event.message.role !== "assistant") return;
-    // Safety: ensure TTFT timer is stopped even if no deltas arrived
-    if (state.ttftTimer) {
-      clearInterval(state.ttftTimer);
-      state.ttftTimer = null;
-    }
+    // Safety: ensure TTFT timer is stopped even if no content arrived.
+    stopTtftTimer();
     state.tokenSpeedEngine.finish(
-      event.message.usage?.output ?? 0,
+      event.message.usage,
       providerTimingOf(event.message),
+      (event.message as { durationMs?: number }).durationMs,
     );
     immediateUpdate(ctx);
   });

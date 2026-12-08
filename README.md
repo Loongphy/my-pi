@@ -51,7 +51,7 @@ A status bar suite: a header above the editor showing model, working directory a
 | index | Entry point, orchestrates the footer slots and status modules |
 | header | Rich status header above the editor |
 | git | Branch, ahead/behind, staged/modified/deleted/untracked counts |
-| tps | Live TPS estimate while streaming, accurate TPS after completion, TTFT |
+| tps | Live TPS estimate while streaming, final decode TPS from `usage.output`, TTFT; `~` marks a whole-turn rate, `≈` marks a final token-count estimate when the provider reported no usage |
 | title | Braille spinner in the terminal title |
 | statusline | `/statusline` config command |
 

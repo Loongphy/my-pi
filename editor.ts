@@ -172,6 +172,7 @@ import {
 	type TUI,
 	matchesKey,
 	isKeyRelease,
+	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 
@@ -2214,8 +2215,16 @@ export class CodexComposer extends CustomEditor {
 		// Prepend a single open row so the panel does not sit flush against the
 		// widget above (e.g. the status header). Because the text is centered in
 		// the filled panel below, this one row reads as a subtle gap rather than a
-		// large empty band.
-		lines.unshift("");
+		// large empty band. When a transcript selection is active, reuse the same
+		// row for the quote hint: it makes the Enter-to-quote gesture discoverable
+		// without changing the composer height (which would move the selection).
+		const selectionText = this.tui.mode === "fullscreen" && this.focused
+			? readTranscriptSelection(this.tui, this)
+			: undefined;
+		const quoteHint = selectionText
+			? truncateToWidth(this.piTheme.fg("dim", " ↵ Enter 引用选中文本 · Esc 取消"), width)
+			: "";
+		lines.unshift(quoteHint);
 
 		return lines;
 	}

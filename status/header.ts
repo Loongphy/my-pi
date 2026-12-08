@@ -185,7 +185,7 @@ function rightSideBudget(config: StatusLineConfig, contextWindow: number | undef
         const cw = formatTokens(contextWindow ?? 0);
         segs.push(4 + 1 + cw.length + 1 + cw.length); // "100% X/Y"
     }
-    if (config.tokenSpeed) segs.push(19); // "9999 t/s TTFT 99.9s"
+    if (config.tokenSpeed) segs.push(44); // "~≈9999 t/s TTFT 999.9s (wait 999s)"
     if (config.tokenStats) segs.push(26); // "↑9999k ↓9999k R9999k W9999k"
     if (segs.length === 0) return 0;
     // 段间分隔符 + 与左侧之间的分隔符
@@ -368,13 +368,21 @@ export function buildStatusHeader(
         }
 
         // 6. Token speed + TTFT (no separator between them, both accent colour)
-        if (config.tokenSpeed && data.tokenSpeedEngine.tps > 0) {
-            const tpsPrefix = data.tokenSpeedEngine.isWholeTurnTps ? "~" : "";
-            let speedStr = `\u{F04C5} ${tpsPrefix}${data.tokenSpeedEngine.tps.toFixed(0)} t/s`;
-            if (config.ttft && data.tokenSpeedEngine.ttftSec > 0) {
-                speedStr += ` TTFT ${data.tokenSpeedEngine.ttftSec.toFixed(1)}s`;
+        if (config.tokenSpeed) {
+            const tps = data.tokenSpeedEngine.tps;
+            const ttft = data.tokenSpeedEngine.ttftSec;
+            if (tps > 0 || (config.ttft && ttft > 0)) {
+                const tpsPrefix = `${data.tokenSpeedEngine.isWholeTurnTps ? "~" : ""}${data.tokenSpeedEngine.isEstimated ? "≈" : ""}`;
+                let speedStr = tps > 0
+                    ? `\u{F04C5} ${tpsPrefix}${tps.toFixed(0)} t/s`
+                    : "";
+                if (config.ttft && ttft > 0) {
+                    const wait = data.tokenSpeedEngine.waitSec;
+                    const ttftStr = `TTFT ${ttft.toFixed(1)}s${wait >= 1 ? ` (wait ${wait.toFixed(0)}s)` : ""}`;
+                    speedStr = speedStr.length > 0 ? `${speedStr} ${ttftStr}` : ttftStr;
+                }
+                if (speedStr.length > 0) parts.push(theme.fg("accent", speedStr));
             }
-            parts.push(theme.fg("accent", speedStr));
         }
 
         if (parts.length === 0) return "";
