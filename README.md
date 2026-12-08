@@ -63,6 +63,8 @@ A status bar suite: a header above the editor showing model, working directory a
 
 A Codex-style composer: a filled panel with a bold `❯` prompt (green in `!bash` mode). `$skill` mentions highlight in the theme accent, and typing `$` opens a picker over every indexed skill (agents, codex, claude, pi); unknown tokens stay untouched. Chinese IME aliases `￥` → `$` and leading `！` → `!` are rewritten in place.
 
+Pasted images become `[Image #N]` chips and are attached to the prompt on submit. When a clipboard carries both a file path and the bitmap (PixPin, Explorer), the terminal-pasted path is folded into the same chip instead of appearing next to it.
+
 Typing `@name` also offers directories pi already knows — trusted paths from `trust.json` plus the working directories of recent sessions — with their absolute path in the picker. Selecting one inserts the complete path and a space, so projects outside the current cwd need no manual path assembly. Ordinary `@` file/path completion still works.
 
 ![@directory aliases](https://github.com/user-attachments/assets/4cfbbfce-e365-43f2-903c-6e372f04deed)

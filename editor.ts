@@ -12,6 +12,11 @@
  * submitted. The chip is plain text in the draft, so editing, undo, history,
  * copy and queueing all keep working; only this extension knows the mapping.
  *
+ * A clipboard can carry the same screenshot both as a file and as a bitmap
+ * (PixPin, Explorer). Windows Terminal then pastes the file path while pi
+ * attaches the bitmap. The chip insertion consumes that path, so one paste
+ * still reads as one `[Image #N]` instead of `C:\...\shot.jpg [Image #N]`.
+ *
  * ── 1. Codex Composer restyle ──────────────────────────────────────────────
  * The default pi editor draws its chrome as top/bottom `─` border lines. Codex
  * instead draws the composer as a single filled panel: a solid background
@@ -143,6 +148,7 @@
 
 import { execFileSync } from "node:child_process";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, type Dirent } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import {
@@ -1516,6 +1522,14 @@ function readTranscriptSelection(tui: TUI, composer?: unknown): string | undefin
 const CLIPBOARD_IMAGE_PATH_RE = /^(?:[A-Za-z]:)?[\\/].*pi-clipboard-[0-9a-fA-F-]+\.(png|jpe?g|webp|gif)$/;
 const CLIPBOARD_IMAGE_IN_TEXT_RE =
 	/(^|[\s(])((?:[A-Za-z]:)?[\\/][^\s"'()]*pi-clipboard-[0-9a-fA-F-]+\.(?:png|jpe?g|webp|gif))(?=$|[\s)])/g;
+/**
+ * A real image file path (Windows, UNC or POSIX), which is what Windows
+ * Terminal pastes for a copied file. PixPin and Explorer put both this path
+ * and the bitmap on the clipboard: WT inserts the path, pi reads the image and
+ * our chip replaces the path. Without the merge the composer shows
+ * `C:\...\shot.jpg [Image #1]` for one paste.
+ */
+const PASTED_IMAGE_FILE_PATH_RE = /^(?:[A-Za-z]:[\\/]|\\\\|\/)[^\r\n]*\.(?:png|jpe?g|webp|gif)$/i;
 const IMAGE_TOKEN_RE = /\[Image #(\d+)\]/g;
 
 type PastedImage = { path: string; mimeType: string };
@@ -1525,6 +1539,44 @@ type PastedImage = { path: string; mimeType: string };
 const pastedImageById = new Map<number, PastedImage>();
 const pastedImageIdByPath = new Map<string, number>();
 let nextPastedImageId = 1;
+
+/**
+ * Base64 of a chip's temp file, so queueing / steering / re-sending the same
+ * chip does not re-read and re-encode a multi-megabyte screenshot. Bounded by
+ * total encoded size; oldest entries are evicted first.
+ */
+const imageBase64ByPath = new Map<string, string>();
+let imageBase64Bytes = 0;
+const IMAGE_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+const IMAGE_CACHE_MAX_ENTRY_BYTES = 8 * 1024 * 1024;
+
+async function imageBase64(filePath: string): Promise<string> {
+	const cached = imageBase64ByPath.get(filePath);
+	if (cached !== undefined) {
+		// Refresh LRU order without re-reading the file.
+		imageBase64ByPath.delete(filePath);
+		imageBase64ByPath.set(filePath, cached);
+		return cached;
+	}
+	const encoded = (await readFile(filePath)).toString("base64");
+	if (encoded.length <= IMAGE_CACHE_MAX_ENTRY_BYTES) {
+		imageBase64ByPath.set(filePath, encoded);
+		imageBase64Bytes += encoded.length;
+		while (imageBase64Bytes > IMAGE_CACHE_MAX_BYTES) {
+			const oldest = imageBase64ByPath.keys().next().value;
+			if (oldest === undefined) break;
+			const evicted = imageBase64ByPath.get(oldest);
+			imageBase64ByPath.delete(oldest);
+			imageBase64Bytes -= evicted?.length ?? 0;
+		}
+	}
+	return encoded;
+}
+
+function clearImageBase64Cache(): void {
+	imageBase64ByPath.clear();
+	imageBase64Bytes = 0;
+}
 
 function imageMimeTypeFromPath(filePath: string): string {
 	switch (filePath.slice(filePath.lastIndexOf(".") + 1).toLowerCase()) {
@@ -1639,6 +1691,10 @@ export class CodexComposer extends CustomEditor {
 	 *  the same image a second time. Windows Terminal normally swallows the
 	 *  press (its paste action) and forwards only the release. */
 	private ctrlVPressedAt = 0;
+	/** Image path the terminal pasted for the same clipboard image that pi is
+	 *  about to attach. Chip insertion consumes it, so one paste reads as one
+	 *  `[Image #N]` instead of `path [Image #N]`. */
+	private pendingPastedImagePath?: { text: string; line: number; col: number; at: number };
 
 	constructor(
 		tui: TUI,
@@ -1758,6 +1814,46 @@ export class CodexComposer extends CustomEditor {
 			baseMoveCursor.call(this, deltaLine, deltaCol);
 			this.probeSkillAutocomplete();
 		};
+
+		// Windows Terminal pastes a copied file as its path, while the bitmap on
+		// the same clipboard is what pi's image reader picks up. Remember a
+		// just-pasted image path so the chip insertion below can replace it
+		// instead of leaving `path [Image #N]` in the composer. `handlePaste` is
+		// private on the base editor, so shadow it like `createAutocompleteList`.
+		const baseHandlePaste = (Editor.prototype as unknown as {
+			handlePaste: (text: string) => void;
+		}).handlePaste;
+		(this as unknown as Record<string, unknown>).handlePaste = (text: string) => {
+			const wasBashMode = isBashModeText(this.getText());
+			baseHandlePaste.call(this, text);
+			const path = text.trim();
+			if (wasBashMode || !PASTED_IMAGE_FILE_PATH_RE.test(path)) return;
+			const { line, col } = this.getCursor();
+			const current = this.getLines()[line] ?? "";
+			if (!current.slice(0, col).endsWith(path)) return;
+			this.pendingPastedImagePath = { text: path, line, col, at: Date.now() };
+		};
+	}
+
+	/**
+	 * Remove the terminal-pasted path that belongs to the image now arriving as
+	 * a chip. Only the exact text recorded at the same caret is touched, so a
+	 * stale or typed path is never deleted. Returns whether it removed one.
+	 */
+	private consumePendingPastedImagePath(): boolean {
+		const pending = this.pendingPastedImagePath;
+		this.pendingPastedImagePath = undefined;
+		if (!pending || Date.now() - pending.at > 5000) return false;
+		const { line, col } = this.getCursor();
+		if (line !== pending.line || col !== pending.col) return false;
+		const current = this.getLines()[line] ?? "";
+		if (!current.slice(0, col).endsWith(pending.text)) return false;
+
+		const cut = col - pending.text.length;
+		const state = (this as unknown as { state: { lines: string[]; cursorCol: number } }).state;
+		state.lines[line] = current.slice(0, cut) + current.slice(col);
+		state.cursorCol = cut;
+		return true;
 	}
 
 	/**
@@ -1769,10 +1865,14 @@ export class CodexComposer extends CustomEditor {
 	override insertTextAtCursor(text: string): void {
 		const image = clipboardImagePath(text);
 		if (!image || isBashModeText(this.getText())) {
+			// A non-chip insertion means the pending path was not the prelude to
+			// this image after all; do not let it linger into a later paste.
+			this.pendingPastedImagePath = undefined;
 			super.insertTextAtCursor(text);
 			return;
 		}
 
+		this.consumePendingPastedImagePath();
 		const id = imageIdFor(image.path);
 		const { line, col } = this.getCursor();
 		const current = this.getLines()[line] ?? "";
@@ -2127,8 +2227,12 @@ export default function (pi: ExtensionAPI) {
 	 * passes text only (the editor never held the bytes), so this is where a
 	 * `[Image #N]` becomes an actual attachment. Chips whose temp file is gone
 	 * stay as plain text instead of failing the prompt.
+	 *
+	 * The reads are async and cached: a pasted screenshot can be several MB, and
+	 * a synchronous read+base64 on the input path freezes the TUI right when the
+	 * prompt is submitted (and again for every queued/steered re-submit).
 	 */
-	pi.on("input", (event) => {
+	pi.on("input", async (event) => {
 		if (event.source !== "interactive" || !event.text.includes("[Image #")) return;
 
 		const ids = new Set<number>();
@@ -2139,22 +2243,22 @@ export default function (pi: ExtensionAPI) {
 		if (ids.size === 0) return;
 
 		const images = [...(event.images ?? [])];
-		let added = 0;
-		for (const id of ids) {
-			const image = pastedImageById.get(id);
-			if (!image) continue;
-			try {
-				images.push({
-					type: "image",
-					data: readFileSync(image.path).toString("base64"),
-					mimeType: image.mimeType,
-				});
-				added++;
-			} catch {
-				// The temp file may have been cleaned up; keep the chip as text.
-			}
+		const resolved = await Promise.all(
+			[...ids].map(async (id) => {
+				const image = pastedImageById.get(id);
+				if (!image) return undefined;
+				try {
+					return { type: "image" as const, data: await imageBase64(image.path), mimeType: image.mimeType };
+				} catch {
+					// The temp file may have been cleaned up; keep the chip as text.
+					return undefined;
+				}
+			}),
+		);
+		for (const block of resolved) {
+			if (block) images.push(block);
 		}
-		if (added === 0) return;
+		if (images.length === (event.images?.length ?? 0)) return;
 		return { action: "transform" as const, text: event.text, images };
 	});
 
@@ -2165,6 +2269,7 @@ export default function (pi: ExtensionAPI) {
 			pastedImageById.clear();
 			pastedImageIdByPath.clear();
 			nextPastedImageId = 1;
+			clearImageBase64Cache();
 		}
 
 		// ctx.ui.theme is a live reference: it tracks runtime theme switches.
