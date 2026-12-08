@@ -91,13 +91,13 @@ The pi check uses the same endpoint, User-Agent, timeout and gates as pi's own `
 
 ![tool-tui](https://github.com/user-attachments/assets/95f4eb91-b7e7-4afb-a483-9296e928b3ee)
 
-Devin-CLI style compact rows for `read`, `write`, `edit`, `bash` and `powershell`: one line per call with a status icon, the path or command, and the numbers that matter (`+12 -3`, `120 lines`, `(exit 1)`). Tool behavior is untouched and `Ctrl+O` still expands pi's original output.
+Devin-CLI style compact rows for `read`, `write`, `edit`, `bash` and `powershell`: one line per call with a status icon, the path or command, and the numbers that matter (`+12 -3`, `120 lines`, `(exit 1)`). The shell deadline (`(timeout 60s)`) is shown only while the call is running — a finished successful row drops it (a timed-out failure keeps the limit, since it explains the error). Collapsed rows are hard-clipped at the edge (no trailing ellipsis); `Ctrl+O` hands the row back to pi's own renderers, so the full command, file content or diff and the complete output appear unabridged. Tool behavior is untouched.
 
 ---
 
 ## bash-default-timeout.ts
 
-pi ships no default shell timeout, so a model that omits it can hang a tool call. This injects 60s (600s for installs, builds and test runs), fixes millisecond mixups (`180000` means 3 minutes, not 50 hours), and caps everything at 7200s. The `timeout` schema text and the rendered call are updated to match the deadline that actually applies.
+pi ships no default shell timeout, so a model that omits it can hang a tool call. This injects 60s (600s for installs, builds and test runs), fixes millisecond mixups (`180000` means 3 minutes, not 50 hours), and caps everything at 7200s. The `timeout` schema text and the rendered call are updated to match the deadline that actually applies; `tool-tui` shows it only while the call is still running.
 
 The `tool_call` hook covers nested calls from codemode and subagents; `!command` runs are left alone. `powershell` is Windows-only.
 

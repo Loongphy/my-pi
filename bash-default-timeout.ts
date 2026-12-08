@@ -20,6 +20,8 @@
  *
  * TUI 的 `(timeout 60s)` 只能靠覆盖 `renderCall` 补：pi 在 `tool_execution_start`
  * 就渲染这次调用了，那是 `tool_call` 之前，直接改 input 追不回已经画出来的帧。
+ * tool-tui 只在这个调用仍在执行时显示该值，完成后的行不再保留这份静态噪音。
+ * （超时失败是例外：结果里的实际上限仍会显示，用来解释错误。）
  *
  * 作用范围：`tool_call` 钩子覆盖所有路径（含 codemode / 子代理的 nested 调用，
  * 它们走同一条 beforeToolCall）。用户自己敲的 `!command` 走 user_bash，不经过

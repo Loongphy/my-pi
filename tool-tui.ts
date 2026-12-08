@@ -110,7 +110,11 @@ function installTightSpacingPatch(): void {
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/** Single-line text that truncates with an ellipsis and never wraps. */
+/**
+ * Single-line text that truncates hard at the row edge and never wraps.
+ * No trailing ellipsis: the row is already obviously clipped, and the marker
+ * only eats a column without adding information.
+ */
 class OneLine implements Component {
 	private readonly text: string;
 	private readonly keepEnd: string;
@@ -127,11 +131,11 @@ class OneLine implements Component {
 	render(width: number): string[] {
 		const available = Math.max(1, width - this.paddingX * 2);
 		const suffix = this.keepEnd
-			? truncateToWidth(this.keepEnd, Math.max(0, available - 1), "…")
+			? truncateToWidth(this.keepEnd, Math.max(0, available - 1), "")
 			: "";
 		const bodyWidth = Math.max(1, available - visibleWidth(suffix));
 		const firstLine = this.text.split("\n")[0] ?? "";
-		const body = truncateToWidth(firstLine, bodyWidth, "…");
+		const body = truncateToWidth(firstLine, bodyWidth, "");
 		const pad = " ".repeat(this.paddingX);
 		const withPadding = pad + body + suffix + pad;
 		const fill = Math.max(0, width - visibleWidth(withPadding));
@@ -153,6 +157,14 @@ interface ToolTuiState {
 	// waiting spinner
 	spinner?: ReturnType<typeof setInterval>;
 	spinnerFrame?: number;
+
+	// expanded view, delegated to the host renderers (full command and full output)
+	hostCall?: Component;
+	hostCallBox?: Box;
+	hostResult?: Component;
+	hostResultBox?: Box;
+	/** The host shell renderers keep their 1s elapsed-time clock in this field. */
+	interval?: ReturnType<typeof setInterval>;
 
 	// errors
 	error?: string;
@@ -221,6 +233,17 @@ function stopSpinner(state: ToolTuiState): void {
 		state.spinner = undefined;
 	}
 	liveSpinners.delete(state);
+}
+
+/** Rows whose host renderer keeps an elapsed-time interval alive. */
+const liveHostTimers = new Set<ToolTuiState>();
+
+function stopHostTimer(state: ToolTuiState): void {
+	if (state.interval) {
+		clearInterval(state.interval);
+		state.interval = undefined;
+	}
+	liveHostTimers.delete(state);
 }
 
 function statusIcon(ctx: RenderContextLike, theme: Theme): string {
@@ -362,6 +385,36 @@ function updateShellState(result: ToolResultLike, ctx: RenderContextLike): void 
 	}
 }
 
+/** Host renderers that already draw their own padding (`renderShell: "self"`). */
+function isSelfShell(base: ToolRenderers | undefined): boolean {
+	return base?.renderShell === "self";
+}
+
+/**
+ * Expanded rows show the host renderer's call summary: the full command, the full file,
+ * or the complete edit diff. Only the collapsed one-line row is truncated.
+ */
+function hostCall(
+	base: ToolRenderers | undefined,
+	args: any,
+	theme: Theme,
+	ctx: any,
+): Component | undefined {
+	if (!base?.renderCall) return undefined;
+	const state = ctx.state as ToolTuiState;
+	const component = base.renderCall(args, theme, {
+		...ctx,
+		lastComponent: state.hostCall,
+	});
+	state.hostCall = component;
+	if (isSelfShell(base)) return component;
+	// Default-shell renderers rely on the host content box for their one-column padding.
+	const box = (state.hostCallBox ??= new Box(1, 0));
+	box.clear();
+	box.addChild(component);
+	return box;
+}
+
 function expandedResult(
 	base: ToolRenderers | undefined,
 	result: any,
@@ -369,10 +422,26 @@ function expandedResult(
 	theme: Theme,
 	ctx: any,
 ): Component {
-	if (!options.isPartial) stopSpinner(ctx.state);
-	if (!options.expanded) return new Container();
-	const content = base?.renderResult?.(result, options, theme, ctx) ?? new Container();
-	const box = new Box(1, 0);
+	const state = ctx.state as ToolTuiState;
+	// The spinner belongs to the dense one-line row; the expanded view delegates to the host.
+	if (!options.isPartial || options.expanded) stopSpinner(state);
+	if (!options.expanded) {
+		// The host clock only feeds the expanded view; stop ticking while it is hidden.
+		stopHostTimer(state);
+		return new Container();
+	}
+	const content = base?.renderResult
+		? base.renderResult(result, options, theme, { ...ctx, lastComponent: state.hostResult })
+		: new Container();
+	state.hostResult = content;
+	// The host renderer starts its 1s clock inside renderResult when the row is partial.
+	if (state.interval) liveHostTimers.add(state);
+	else liveHostTimers.delete(state);
+	if (isSelfShell(base)) return content;
+	// Keep the padding wrapper stable (and fed the host component, not itself) so repeated
+	// redraws while streaming do not accumulate indentation.
+	const box = (state.hostResultBox ??= new Box(1, 0));
+	box.clear();
 	box.addChild(content);
 	return box;
 }
@@ -382,6 +451,10 @@ function createReadRenderer(base: ToolRenderers | undefined): ToolRenderers {
 		...base,
 		renderShell: "self",
 		renderCall(args: any, theme, ctx) {
+			if (ctx.expanded) {
+				const host = hostCall(base, args, theme, ctx);
+				if (host) return host;
+			}
 			const state = ctx.state as ToolTuiState;
 			const start = asNumber(args?.offset) ?? 1;
 			const requestedLimit = asNumber(args?.limit);
@@ -419,6 +492,10 @@ function createWriteRenderer(base: ToolRenderers | undefined): ToolRenderers {
 		...base,
 		renderShell: "self",
 		renderCall(args: any, theme, ctx) {
+			if (ctx.expanded) {
+				const host = hostCall(base, args, theme, ctx);
+				if (host) return host;
+			}
 			const state = ctx.state as ToolTuiState;
 			const content = args?.content;
 			const lines = typeof content === "string" ? countLines(content) : undefined;
@@ -444,6 +521,10 @@ function createEditRenderer(base: ToolRenderers | undefined): ToolRenderers {
 		...base,
 		renderShell: "self",
 		renderCall(args: any, theme, ctx) {
+			if (ctx.expanded) {
+				const host = hostCall(base, args, theme, ctx);
+				if (host) return host;
+			}
 			const state = ctx.state as ToolTuiState;
 			if (!state.fromResult) {
 				const stats = editArgsStats(args);
@@ -476,6 +557,10 @@ function createShellRenderer(
 		...base,
 		renderShell: "self",
 		renderCall(args: any, theme, ctx) {
+			if (ctx.expanded) {
+				const host = hostCall(base, args, theme, ctx);
+				if (host) return host;
+			}
 			const state = ctx.state as ToolTuiState;
 			const command =
 				typeof args?.command === "string" ? args.command.replace(/\n/g, " ") : "...";
@@ -485,7 +570,10 @@ function createShellRenderer(
 			const label = showLabel ? `${labelText(shellName, theme, ctx)} ` : "";
 			let text = `${statusIcon(ctx, theme)} ${label}${theme.fg("warning", command)}`;
 			let keepEnd = "";
-			if (timeout !== undefined) {
+			// The deadline is only useful while the call is live; on a finished row it is
+			// just noise. A timed-out result is the exception: there the limit explains the
+			// error, so state.timeout (only set from the result) keeps it visible.
+			if (timeout !== undefined && (ctx.isPartial || state.timeout !== undefined)) {
 				keepEnd += theme.fg("muted", ` (timeout ${timeout}s)`);
 			}
 			if (ctx.isError) {
@@ -510,6 +598,7 @@ export default function (pi: ExtensionAPI) {
 	// and a leaked 100ms interval would keep re-rendering a dead row forever.
 	pi.on("session_shutdown", () => {
 		for (const state of [...liveSpinners]) stopSpinner(state);
+		for (const state of [...liveHostTimers]) stopHostTimer(state);
 	});
 	pi.registerToolRenderer((name, next): ToolRenderers | undefined => {
 		const base = next();
