@@ -13,28 +13,21 @@
  *
  * Cooperation with the request-logger plugin (unified 429 flow):
  * - request-logger only logs/monitors; 429 responses pass through untouched
- * - this plugin retries every 429 at the fetch layer (default sequence
- *   5s,10s,20s,30s,60s,90s... +30s each, up to MAX_RETRIES times)
+ * - this plugin retries every non-opencode 429 at the fetch layer (default
+ *   sequence 5s,10s,20s,30s,60s,90s... +30s each, up to MAX_RETRIES times)
  * - 429 ownership is decided by URL gating (see RATE_LIMIT_RULES): when a
  *   provider's permanent/hard-limit signature matches, the original response
- *   is handed back untouched and the provider handles it (workbuddy raises a
- *   purchase prompt, the opencode SDK classifies the error by marker);
- *   unowned/unmatched 429s are always retried by default. UI output belongs
- *   to the provider; this plugin never oversteps.
+ *   is handed back and the provider handles it (workbuddy raises a purchase
+ *   prompt); unowned/unmatched 429s are always retried by default.
+ * - opencode.ai is passed through untouched: the opencode-provider extension
+ *   owns all of its 429 handling (free daily quota, paid Go limits, reset-time
+ *   display via after_provider_response/message_end, session rotation). This
+ *   plugin does no body parsing or annotation for opencode.
  *
- * Reset-time annotation (codex-style "resets at HH:MM", opencode-only):
- * - before a terminal opencode.ai 429 is handed back, annotateResetTime()
- *   injects the server-provided reset time into the JSON body (Retry-After
- *   header / body "Resets in" text): resets_at ("14:30" / "14:30 5 Mar",
- *   same format as the codex TUI's format_reset_timestamp) plus the
- *   remaining duration resets_in. The fields are added both at the top
- *   level and inside body.error, and a " (Free usage limit resets at
- *   14:30)" suffix is appended to error.message, so whichever shape the
- *   provider SDK surfaces (openai error.error JSON dump, anthropic
- *   error.message) carries the info into the final error the TUI displays.
- * - non-opencode terminal 429s (workbuddy quota, generic >10min hard
- *   limit) keep the historical top-level resets_in only; those providers
- *   have their own error UX and do not need the codex annotation.
+ * Reset-time annotation (generic providers):
+ * - a terminal non-opencode 429 with a server-provided wait (Retry-After
+ *   header / body "Resets in" text) gets a top-level resets_in field before it
+ *   is handed back, so the SDK error can show when it will recover.
  *
  * NOTE: this file is intentionally pure ASCII. Older versions mixed in
  * non-ASCII characters (CJK comments, em dashes) that show up as mojibake in
@@ -113,15 +106,6 @@ const RATE_LIMIT_RULES: RateLimitRule[] = [
       return /额度已用尽|加量包|quota exhausted|insufficient_quota|usage limit/i.test(body);
     },
   },
-  // opencode (Codex-compatible endpoint): usage-limit error types (same
-  // classification as pi upstream's isTerminalRateLimitError); on hit the
-  // response is handed back and the SDK reports by marker.
-  {
-    name: "opencode",
-    match: (url) => /opencode\.ai/i.test(url),
-    isTerminal: (body) =>
-      /FreeUsageLimitError|GoUsageLimitError|UsageLimitError|insufficient_quota|Monthly usage limit/i.test(body),
-  },
   // devin (server.codeium.com): the provider owns both the rolling
   // 5-requests/60 s `request rate limit` and the free-model 429. Hand every
   // Devin 429 back so the provider's client-side limiter can wait for a slot
@@ -143,46 +127,6 @@ const RATE_LIMIT_RULES: RateLimitRule[] = [
 // (Retry-After / body reset time), applied to any request, independent of
 // any provider signature.
 const HARD_LIMIT_WAIT_MS = 10 * 60 * 1000; // 10 minutes
-
-// ============================================================
-// Free-model retry ownership handoff (paired with opencode-provider.ts)
-//
-// Failures of the free-tier models listed in OPENCODE_FREE_RETRY_MODELS
-// (default "x-preview-f-free,ox-alpha-free") are retried solely by the
-// opencode-provider plugin on a fixed 60s cadence. 429 responses for such
-// requests are handed back untouched - they never enter this plugin's
-// wait-and-retry sequence - so exactly one retry owner remains per model.
-// Only requests to opencode.ai are matched; the model is identified by the
-// JSON body field "model":"<id>" (no streaming-body reads).
-// ============================================================
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-const FREE_RETRY_MODEL_IDS = (process.env.OPENCODE_FREE_RETRY_MODELS || "x-preview-f-free,ox-alpha-free")
-  .split(",")
-  .map((s) => s.trim())
-  .filter(Boolean);
-const FREE_MODEL_BODY_RE =
-  FREE_RETRY_MODEL_IDS.length > 0
-    ? new RegExp(`"model"\\s*:\\s*"(${FREE_RETRY_MODEL_IDS.map(escapeRegExp).join("|")})"`)
-    : undefined;
-
-/** True when this request targets a free model whose retries belong to opencode-provider. */
-function isFreeModelOwnedRequest(input: RequestInfo | URL, init?: RequestInit): boolean {
-  if (!FREE_MODEL_BODY_RE) return false;
-  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-  if (!/opencode\.ai/i.test(url)) return false;
-  try {
-    const request = typeof input === "object" && input !== null && !(input instanceof URL) ? (input as Request) : undefined;
-    const rawBody = init?.body != null ? init.body : request?.body;
-    if (typeof rawBody !== "string") return false;
-    return FREE_MODEL_BODY_RE.test(rawBody);
-  } catch {
-    return false;
-  }
-}
 
 export default function (pi: ExtensionAPI) {
   // State
@@ -328,46 +272,16 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
-   * Extract body.error.message from an opencode.ai 429 body for passthrough.
-   * Single-line + truncated, so the retry line shows the real upstream reason.
-   * opencode-only: other providers keep the generic warning.
-   */
-  function extractOpencodeDetail(body: string): string | undefined {
-    try {
-      const parsed = JSON.parse(body) as Record<string, unknown>;
-      const err = (parsed?.error ?? parsed) as Record<string, unknown>;
-      const msg = err?.message;
-      if (typeof msg !== "string" || !msg.trim()) return undefined;
-      const oneLine = msg.replace(/\s+/g, " ").trim();
-      return oneLine.length > 220 ? oneLine.slice(0, 220) + "..." : oneLine;
-    } catch {
-      return undefined;
-    }
-  }
-
-  async function getOpencodeDetail(response: Response, url: string): Promise<string | undefined> {
-    if (!/opencode\.ai/i.test(url)) return undefined;
-    try {
-      const body = await response.clone().text();
-      return extractOpencodeDetail(body);
-    } catch {
-      return undefined;
-    }
-  }
-
-  /**
    * Single live countdown line in the CHAT area (the position the old
    * per-retry warnings used). Consecutive "info" notifies update the SAME
    * line in place (pi's showStatus mechanism), so we get one changing line
    * instead of one line per retry. The "Warning: " prefix keeps it looking
    * like the original warning; the color is dim because warning-type
    * notifications always append a new line and cannot be updated in place.
-   * detail is the passthrough body.error.message for opencode 429s.
    */
-  function setRateLimitLine(remainingSec: number, attempt: number, detail?: string): void {
-    const suffix = detail ? ` - ${detail}` : "";
+  function setRateLimitLine(remainingSec: number, attempt: number): void {
     safeNotify(
-      `Warning: Received 429 (Too Many Requests) - retry ${attempt}/${MAX_RETRIES} in ${remainingSec}s; disable with /429-retry off${suffix}`,
+      `Warning: Received 429 (Too Many Requests) - retry ${attempt}/${MAX_RETRIES} in ${remainingSec}s; disable with /429-retry off`,
       "info"
     );
   }
@@ -432,69 +346,15 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
-   * Codex-style reset timestamp, port of the codex TUI's
-   * format_reset_timestamp (tui/src/status/helpers.rs): same-day resets
-   * render as "14:30", resets on a later day as "14:30 5 Mar".
-   * Local time, zero-padded HH:MM, unpadded day-of-month, English month.
-   */
-  const RESET_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  function formatResetAt(resetAt: Date, now: Date = new Date()): string {
-    const time = `${String(resetAt.getHours()).padStart(2, "0")}:${String(resetAt.getMinutes()).padStart(2, "0")}`;
-    const sameDay =
-      resetAt.getFullYear() === now.getFullYear() &&
-      resetAt.getMonth() === now.getMonth() &&
-      resetAt.getDate() === now.getDate();
-    return sameDay ? time : `${time} ${resetAt.getDate()} ${RESET_MONTHS[resetAt.getMonth()]}`;
-  }
-
-  /**
-   * Extract a human-readable limit label from a 429 body, mirroring
-   * opencode-src's GoUsageLimitError handling (metadata.limitName) plus the
-   * zen error-type markers. Returns undefined when the body carries no
-   * recognizable usage-limit marker (generic 429s stay unlabeled).
-   */
-  function extractLimitLabel(body: string): string | undefined {
-    try {
-      const parsed = JSON.parse(body) as Record<string, unknown>;
-      const err = (parsed?.error ?? parsed) as Record<string, unknown>;
-      const errType = typeof err?.type === "string" ? err.type : "";
-      if (errType.includes("FreeUsageLimitError")) return "Free usage";
-      if (errType.includes("GoUsageLimitError")) return "Go usage";
-      const metadata = (err?.metadata ?? {}) as Record<string, unknown>;
-      if (typeof metadata?.limitName === "string" && metadata.limitName.trim()) {
-        return metadata.limitName.trim();
-      }
-    } catch {
-      /* not JSON */
-    }
-    return undefined;
-  }
-
-  /**
    * Inject the server-provided reset time into a terminal 429 body before it
-   * is handed back to the SDK.
-   *
-   * Two modes:
-   * - opencode=true (opencode.ai usage-limit 429s, opencode rule hit): the
-   *   full codex-style annotation - resets_at ("14:30" / "14:30 5 Mar",
-   *   port of the codex TUI's format_reset_timestamp) and resets_in, added
-   *   both top-level and inside body.error, plus a
-   *   " (Free usage limit resets at 14:30)" suffix appended to
-   *   error.message. Whichever shape the SDK surfaces (openai's error.error
-   *   JSON dump, anthropic's error.message) then carries the reset time
-   *   into the final error message the TUI displays.
-   * - opencode=false (workbuddy quota, generic >10min hard limit): keep the
-   *   historical behavior, top-level resets_in only - those providers have
-   *   their own error UX (purchase prompt etc.) and do not need the suffix.
-   *
-   * Only touches JSON bodies, only adds fields / appends a suffix (never
-   * breaks content or changes the status code), so workbuddy's parseErrorJson
-   * and pi's terminal-limit classification are unaffected.
+   * is handed back to the SDK. Generic providers get a top-level resets_in
+   * field only; opencode handles its own richer annotation in the provider
+   * extension. Only touches JSON bodies and only adds fields, so content and
+   * status code are preserved.
    */
   async function annotateResetTime(
     response: Response,
     waitMs: number | null,
-    opencode: boolean,
   ): Promise<Response> {
     if (!waitMs || waitMs <= 0) return response;
     try {
@@ -505,38 +365,8 @@ export default function (pi: ExtensionAPI) {
       if (typeof parsed?.resets_in === "string") return response; // already present
       const headers = new Headers(response.headers);
       headers.delete("content-length"); // new body length differs; avoid header mismatch
-
       const durationStr = formatTime(Math.ceil(waitMs / 1000));
-      if (!opencode) {
-        // historical generic behavior: top-level resets_in only
-        return new Response(JSON.stringify({ ...parsed, resets_in: durationStr }), {
-          status: response.status,
-          statusText: response.statusText,
-          headers,
-        });
-      }
-
-      // opencode-only codex-style annotation
-      const resetAtStr = formatResetAt(new Date(Date.now() + waitMs));
-      const label = extractLimitLabel(body);
-
-      const annotated: Record<string, unknown> = {
-        ...parsed,
-        resets_at: resetAtStr,
-        resets_in: durationStr,
-      };
-      const err = (parsed?.error ?? null) as Record<string, unknown> | null;
-      if (err && typeof err === "object" && !Array.isArray(err) && typeof err.message === "string") {
-        const note = label ? `${label} limit resets at ${resetAtStr}` : `resets at ${resetAtStr}`;
-        annotated.error = {
-          ...err,
-          message: `${err.message} (${note})`,
-          resets_at: resetAtStr,
-          resets_in: durationStr,
-        };
-      }
-
-      return new Response(JSON.stringify(annotated), {
+      return new Response(JSON.stringify({ ...parsed, resets_in: durationStr }), {
         status: response.status,
         statusText: response.statusText,
         headers,
@@ -571,10 +401,10 @@ export default function (pi: ExtensionAPI) {
     let attempts = 0;
     let response = await currentFetch.call(globalThis, input, init);
 
-    // Free-model ownership handoff: return any response as-is (including 429).
-    // The opencode-provider plugin owns retries for these models at a fixed
-    // 60s cadence; no annotation, no wait loop.
-    if (response.status === 429 && isFreeModelOwnedRequest(input, init)) {
+    // opencode provider owns ALL of its 429 handling (free daily quota, paid Go
+    // limits, reset-time display, session rotation). Pass every opencode.ai 429
+    // through untouched: no body parsing, no annotation, no retry.
+    if (response.status === 429 && /opencode\.ai/i.test(url)) {
       return response;
     }
 
@@ -595,16 +425,8 @@ export default function (pi: ExtensionAPI) {
       if (await shouldReturnResponse(response, rule, rawWaitMs)) {
         // Inject the server-provided reset time before handing back
         // (Retry-After header / body "Resets in"), so the SDK error shows
-        // "when it will recover". The full codex-style annotation
-        // (resets_at + error.message suffix) is opencode-only; other
-        // providers keep the historical top-level resets_in.
-        const annotated = await annotateResetTime(response, serverWaitMs, rule?.name === "opencode");
-        const opencodeDetail = await getOpencodeDetail(response, url);
-        // opencode 429: passthrough body.error.message to chat so the real
-        // upstream reason stays visible even when the SDK only shows a code.
-        if (opencodeDetail) {
-          safeNotify(`429 ${opencodeDetail}`, "warning");
-        }
+        // when it will recover.
+        const annotated = await annotateResetTime(response, serverWaitMs);
         isRateLimited = false;
         // If the user aborted while we were annotating / deciding ownership,
         // reject with a real AbortError instead of handing the 429 back.
@@ -628,20 +450,16 @@ export default function (pi: ExtensionAPI) {
       let actualWaitMs = Math.max(rawWaitMs, 1000);
       actualWaitMs = Math.min(actualWaitMs, HARD_LIMIT_WAIT_MS);
 
-      // opencode 429: passthrough body.error.message so the retry line shows
-      // the real upstream reason instead of a generic 429.
-      const retryDetail = await getOpencodeDetail(response, url);
-
       // Single live countdown line in the chat area: shows the concrete wait
       // for THIS attempt and counts it down in place every second - no
       // per-retry warning lines.
-      setRateLimitLine(Math.ceil(actualWaitMs / 1000), attempts, retryDetail);
+      setRateLimitLine(Math.ceil(actualWaitMs / 1000), attempts);
 
       const endTime = Date.now() + actualWaitMs;
       while (Date.now() < endTime) {
         const remainingSec = Math.ceil((endTime - Date.now()) / 1000);
         if (remainingSec <= 0) break;
-        setRateLimitLine(remainingSec, attempts, retryDetail);
+        setRateLimitLine(remainingSec, attempts);
         // Aborted (Esc / Ctrl+C): stop retrying immediately and surface a
         // real abort to the SDK (reject, do NOT resolve with the 429 response).
         if (signal?.aborted) {
