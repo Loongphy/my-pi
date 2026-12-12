@@ -2222,7 +2222,7 @@ export class CodexComposer extends CustomEditor {
 			? readTranscriptSelection(this.tui, this)
 			: undefined;
 		const quoteHint = selectionText
-			? truncateToWidth(this.piTheme.fg("dim", " ↵ Enter to quote selection · Esc to cancel"), width)
+			? truncateToWidth(this.piTheme.fg("dim", " ↵ Enter to quote selection"), width)
 			: "";
 		lines.unshift(quoteHint);
 

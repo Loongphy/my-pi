@@ -16,25 +16,23 @@
  * generated content event. Content includes text, thinking and tool-call
  * arguments: a tool-only response has a first token too.
  *
- * Providers that know more than the event stream exposes (queue time, retries,
- * server-side timing, a buffered stream) can attach a `pi.timing` diagnostic to
- * the final AssistantMessage. Its fields are defined by ProviderTiming below.
+ * Providers that know more than the event stream exposes (retries, server-side
+ * timing, a buffered stream) can attach a `pi.timing` diagnostic to the final
+ * AssistantMessage. Its fields are defined by ProviderTiming below.
  */
 
 export type TimingKind = "decode" | "turn";
 
 export interface ProviderTiming {
-    /** Model TTFT: actual upstream send (after queue/retry) -> first content. */
+    /** Provider-measured TTFT over its own request window. */
     ttftMs?: number;
     /** Provider-computed TPS. `tpsKind` defines its denominator. */
     tps?: number;
     tpsKind?: TimingKind;
     /** Decode window: first content -> last content. */
     decodeMs?: number;
-    /** Whole-turn window: actual upstream send -> last content. Excludes queueMs. */
+    /** Whole-turn window: provider request start -> last content. */
     turnMs?: number;
-    /** Queue/retry wait excluded from ttftMs and turnMs. */
-    queueMs?: number;
     /** Final output token count, when usage.output is unavailable. */
     outputTokens?: number;
     /** False when the provider knows some output was not streamed/observed. */
@@ -100,8 +98,6 @@ export class TokenSpeedEngine {
 
     /** Request start: before_provider_request, or AssistantMessage.timestamp. */
     private _requestStartTime = 0;
-    /** First successful HTTP response; splits queue/retry wait from model TTFT. */
-    private _responseStartTime = 0;
 
     private _firstContentAt = 0;
     private _lastContentAt = 0;
@@ -122,7 +118,6 @@ export class TokenSpeedEngine {
 
     // Provider-authoritative timing (message diagnostics, e.g. pi.timing).
     private _providerTtftMs: number | undefined;
-    private _providerWaitMs: number | undefined;
     private _providerTps: number | undefined;
     private _providerTpsKind: TimingKind | undefined;
     private _providerDecodeMs: number | undefined;
@@ -174,26 +169,11 @@ export class TokenSpeedEngine {
 
     /** Whole-turn window: request start (or provider turn window) -> last content. */
     get turnMs(): number {
-        if (this._providerTurnMs !== undefined) {
-            return this._providerTurnMs + (this._providerWaitMs ?? 0);
-        }
+        if (this._providerTurnMs !== undefined) return this._providerTurnMs;
         if (this._durationMs !== undefined) return this._durationMs;
         if (this._requestStartTime === 0) return 0;
         const end = this._finishedAt || Date.now();
         return Math.max(0, end - this._requestStartTime);
-    }
-
-    /**
-     * Time spent waiting before the provider started responding: queue, retry
-     * backoff and HTTP setup. When a provider publishes queue_ms that wins;
-     * otherwise the first 2xx after_provider_response is the marker.
-     */
-    get waitSec(): number {
-        if (this._providerWaitMs !== undefined) return this._providerWaitMs / 1000;
-        if (this._responseStartTime > 0 && this._requestStartTime > 0) {
-            return Math.max(0, this._responseStartTime - this._requestStartTime) / 1000;
-        }
-        return 0;
     }
 
     /**
@@ -274,7 +254,6 @@ export class TokenSpeedEngine {
     beginRequest(at = Date.now()) {
         this.resetTurnStats();
         this._requestStartTime = at;
-        this._responseStartTime = 0;
         this._waiting = true;
         this._isStreaming = false;
         this._finished = false;
@@ -283,16 +262,6 @@ export class TokenSpeedEngine {
     /** Backwards-compatible name. */
     recordHttpRequest(at = Date.now()) {
         this.beginRequest(at);
-    }
-
-    /**
-     * Call on after_provider_response for a 2xx. The first successful response
-     * marks where queue/retry wait ends and model TTFT begins.
-     */
-    recordResponse(at = Date.now()) {
-        if (this._responseStartTime !== 0) return;
-        if (!this._waiting && !this._isStreaming) return;
-        this._responseStartTime = at;
     }
 
     /**
@@ -307,7 +276,6 @@ export class TokenSpeedEngine {
             this._requestStartTime = typeof messageTimestamp === "number" && messageTimestamp > 0
                 ? messageTimestamp
                 : Date.now();
-            this._responseStartTime = 0;
         } else if (this._requestStartTime === 0) {
             this._requestStartTime = typeof messageTimestamp === "number" && messageTimestamp > 0
                 ? messageTimestamp
@@ -371,11 +339,7 @@ export class TokenSpeedEngine {
             ? outputTokens
             : (timing?.outputTokens ?? 0);
 
-        const queueMs = timing?.queueMs ?? 0;
-        this._providerWaitMs = timing?.queueMs;
-        this._providerTtftMs = timing?.ttftMs !== undefined
-            ? timing.ttftMs + queueMs
-            : undefined;
+        this._providerTtftMs = timing?.ttftMs;
         this._providerTps = timing?.tps;
         this._providerTpsKind = timing?.tpsKind ?? (
             timing?.tps !== undefined && timing.turnMs !== undefined && timing.decodeMs === undefined
@@ -425,7 +389,6 @@ export class TokenSpeedEngine {
         this._waiting = false;
         this._isStreaming = false;
         this._requestStartTime = 0;
-        this._responseStartTime = 0;
         this.resetTurnStats();
     }
 
@@ -435,7 +398,6 @@ export class TokenSpeedEngine {
         this._isStreaming = false;
         this._finished = false;
         this._requestStartTime = 0;
-        this._responseStartTime = 0;
         this._finishedAt = 0;
         this._durationMs = undefined;
         this.resetTurnStats();
@@ -457,7 +419,6 @@ export class TokenSpeedEngine {
         this._generationStartTime = 0;
         this._generationEndTime = 0;
         this._providerTtftMs = undefined;
-        this._providerWaitMs = undefined;
         this._providerTps = undefined;
         this._providerTpsKind = undefined;
         this._providerDecodeMs = undefined;

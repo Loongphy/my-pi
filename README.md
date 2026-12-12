@@ -42,6 +42,8 @@ Only this package:
 pi update https://github.com/Loongphy/my-pi
 ```
 
+The extensions come in two groups. The ones that change what you see on screen come first — `status`, `editor`, `tool-tui`, `session-workbench`, `thinking-level`, `429-retry`. Then the ones with no new affordance of their own, which only change what pi does — `bash-default-timeout`, `shortcuts`, `auto-update`, `theme-follow`, `request-logger`.
+
 ## status/index.ts
 
 A status bar suite: a header above the editor showing model, working directory and git branch, token stats, context usage, generation speed and TTFT; an animated terminal title during agent activity; and `/statusline` to choose which items appear.
@@ -73,27 +75,43 @@ In fullscreen mode, `Enter` on a transcript selection quotes it into the compose
 
 ---
 
-## auto-update.ts
+## tool-tui.ts
 
-![auto-update](https://github.com/user-attachments/assets/16b9a2b2-3475-4861-8f93-b7703e875d73)
+![tool-tui](https://github.com/user-attachments/assets/98b2ad67-d45f-47a4-b4ce-30bc24f4f7b0)
 
-Checks pi itself and the extension packages on TUI startup. When updates exist it runs the matching `pi update` command in a separate process, pipes stdout/stderr so nothing touches the terminal or the composer, and appends the result to the transcript as a custom entry (not sent to the LLM). With no updates or a failed check it stays silent.
+Tool calls render as one compact line instead of pi's multi-line block; `Ctrl+O` hands a row back to pi's own renderers, so the full command, file content or diff and the complete output appear unabridged. Tool behavior is untouched.
 
-The pi check uses the same endpoint, User-Agent, timeout and gates as pi's own `Update Available` banner. A new pi version needs a restart (the running process keeps its loaded modules); updated packages are picked up by `/reload`. `/ext-update` runs it for everything, `/ext-update <package>` for one package. Installation is `pi update`'s decision, so non-npm setups need [`selfUpdateCommand`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/cli.md) in `settings.json`.
+![tool-tui-collapse](https://github.com/user-attachments/assets/e5f76c57-8f54-4800-bcf2-7b9aef3a3d1f)
 
-| Env var | Default | Description |
-|---------|---------|-------------|
-| `PI_AUTO_UPDATE_EXTENSIONS` | `update` | `update` runs it, `check` only notifies, `off` skips the package check |
-| `PI_AUTO_UPDATE_PI` | `update` | Same three values for pi itself |
-| `PI_OFFLINE` / `PI_SKIP_VERSION_CHECK` | unset | Skip the startup check |
+Consecutive tool rows collapse into a single summary line by default (`⠸ 2 commands, 1 thought, 5 reads`). That default comes from how models behave now: DeepSeek-V4.1 works almost entirely through tool calls and writes no prose at all, so a long run of them is pure clutter. Click the summary — or press `Ctrl+O` — to open a scrollable detail view with the full content behind it, in chronological order.
 
 ---
 
-## tool-tui.ts
+## session-workbench.ts
 
-![tool-tui](https://github.com/user-attachments/assets/95f4eb91-b7e7-4afb-a483-9296e928b3ee)
+`Alt+H` / `/workbench` lists every user turn newest first; selecting one expands the user message plus the final reply, `Enter` opens the turn's step-by-step process, and `V` shows the final reply verbatim. A live activity line in the status bar shows the running tool or command.
 
-Devin-CLI style compact rows for `read`, `write`, `edit`, `bash` and `powershell`: one line per call with a status icon, the path or command, and the numbers that matter (`+12 -3`, `120 lines`, `(exit 1)`). The shell deadline (`(timeout 60s)`) is shown only while the call is running — a finished successful row drops it (a timed-out failure keeps the limit, since it explains the error). Collapsed rows are hard-clipped at the edge (no trailing ellipsis); `Ctrl+O` hands the row back to pi's own renderers, so the full command, file content or diff and the complete output appear unabridged. Tool behavior is untouched.
+Keys: `↑↓` select · `PgUp`/`PgDn` scroll · `V` read reply · `Enter` detail · `C` copy · `Esc`/`Q` close
+
+---
+
+## thinking-level.ts
+
+![thinking-level /model picker](https://github.com/user-attachments/assets/f29e4266-933a-42c9-a712-e2ee0b75a475)
+
+Remembers the reasoning level per model and defaults each model to its highest supported level. Switching back restores it; a model without one is raised to its maximum rather than inheriting a lower level. `/model` lists supported levels with the current one highlighted.
+
+**Storage:** `~/.pi/agent/thinking-level-memory.json`
+
+---
+
+## 429-retry.ts
+
+![429 limit](https://github.com/user-attachments/assets/907d920d-5d20-4193-b298-416179fc0c69)
+
+Retries transient HTTP 429s from any provider: 5s → 10s → 20s → 30s → 60s → 90s … (up to 15 attempts), or the server's `Retry-After` / body reset time, with a live status-bar countdown. Permanent limits fail fast with the reset time; opencode usage-limit bodies are annotated with `resets_at` / `resets_in` so the TUI shows them. Devin 429s are handed back to the provider's own limiter instead of being retried.
+
+`/429-retry` toggles it, `/429-retry <seconds>` sets a fixed wait.
 
 ---
 
@@ -109,70 +127,6 @@ The `tool_call` hook covers nested calls from codemode and subagents; `!command`
 | `PI_BASH_LONG_TIMEOUT_SECONDS` | `600` | Deadline for installs, builds and test runs |
 | `PI_BASH_MAX_TIMEOUT_SECONDS` | `7200` | Hard ceiling applied to every value |
 | `PI_BASH_NO_MS_HEURISTIC` | unset | Keep millisecond-looking numbers as seconds |
-
----
-
-## request-logger.ts
-
-Logs every provider request to `~/.pi/agent/requests/<session>/requests-<session>.log` — HTTP status, headers, token counts, model info and a **redacted** request body (message text, tool arguments, images and opaque encrypted payloads such as `bodyBase64` are replaced by their sizes), with sensitive query parameters and auth headers sanitized.
-
-Request bodies are the whole conversation, so they reach tens of megabytes once a few screenshots are in context. The logger therefore bounds its own cost: entries are written asynchronously (never blocking the TUI), bodies above the parse limit are not decoded/parsed at all, the redacted body is truncated, and a session log rotates at the size limit. Logs that already grew large can be deleted freely.
-
-| Env var | Default | Description |
-|---------|---------|-------------|
-| `PI_REQUEST_LOG_MAX_BODY_CHARS` | `32768` | Redacted body kept per request |
-| `PI_REQUEST_LOG_MAX_PARSE_MB` | `2` | Bodies above this are not decoded/parsed (size only) |
-| `PI_REQUEST_LOG_MAX_ENTRY_CHARS` | `262144` | Hard cap for one log entry |
-| `PI_REQUEST_LOG_MAX_MB` | `32` | Rotate the session log at this size (keeps one `.1` generation) |
-| `PI_REQUEST_LOG_DEBUG` | unset | `1` adds a lifecycle/stall timeline to the log |
-
----
-
-## session-workbench.ts
-
-`Alt+H` / `/workbench` lists every user turn newest first; selecting one expands the user message plus the final reply, `Enter` opens the turn's step-by-step process, and `V` shows the final reply verbatim. A live activity line in the status bar shows the running tool or command.
-
-Keys: `↑↓` select · `PgUp`/`PgDn` scroll · `V` read reply · `Enter` detail · `C` copy · `Esc`/`Q` close
-
----
-
-## theme-follow.ts
-
-On Windows Terminal (including WSL/ConPTY) and other terminals without `DECSET 2031`, pi's `system` theme does not follow live light/dark switches: user messages and the composer keep the startup palette while the rest of the UI changes. This extension fixes that.
-
-pi re-queries OSC 10/11/4 only on startup, `/reload`, or a `CSI ?997;1n|2n` report. Windows Terminal answers OSC 11 but never sends that report ([microsoft/terminal#18375](https://github.com/microsoft/terminal/issues/18375); [PR #20335](https://github.com/microsoft/terminal/pull/20335) rejected: apps should query `11;?` themselves).
-
-It polls the same color query every 3 seconds; when the answer changes it updates pi's live `terminalColors` in place and calls `setTheme("system")` to rebuild every token. Only active with `theme: "system"`.
-
-| Env var | Default | Description |
-|---------|---------|-------------|
-| `PI_THEME_FOLLOW` | unset | Set to `off` to disable |
-| `PI_THEME_FOLLOW_POLL_MS` | `3000` | Interval between queries (`0` disables) |
-| `PI_THEME_FOLLOW_DELAY_MS` | `2000` | Delay before the first query, so pi's startup query finishes first |
-| `PI_THEME_FOLLOW_TIMEOUT_MS` | `150` | Per-query timeout |
-| `PI_THEME_FOLLOW_DEBUG` | unset | `1` logs every poll instead of just switches |
-
-Start, stop and switch events go to `~/.pi/agent/tmp/theme-follow.log`.
-
----
-
-## 429-retry.ts
-
-![429 limit](https://github.com/user-attachments/assets/907d920d-5d20-4193-b298-416179fc0c69)
-
-Retries transient HTTP 429s from any provider: 5s → 10s → 20s → 30s → 60s → 90s … (up to 15 attempts), or the server's `Retry-After` / body reset time, with a live status-bar countdown. Permanent limits fail fast with the reset time; opencode usage-limit bodies are annotated with `resets_at` / `resets_in` so the TUI shows them. Devin 429s are handed back to the provider's own limiter instead of being retried.
-
-`/429-retry` toggles it, `/429-retry <seconds>` sets a fixed wait.
-
----
-
-## thinking-level.ts
-
-![thinking-level /model picker](https://github.com/user-attachments/assets/f29e4266-933a-42c9-a712-e2ee0b75a475)
-
-Remembers the reasoning level per model and defaults each model to its highest supported level. Switching back restores it; a model without one is raised to its maximum rather than inheriting a lower level. `/model` lists supported levels with the current one highlighted.
-
-**Storage:** `~/.pi/agent/thinking-level-memory.json`
 
 ---
 
@@ -197,3 +151,55 @@ Remembers the reasoning level per model and defaults each model to its highest s
 | `app.message.dequeue` — pull queued messages back | `Alt+↑` | `Alt+↑` / `Alt+Q` | Matches codex; explicit so WSL gets `Alt+↑` too |
 
 `Ctrl+Enter` needs a terminal that reports modified Enter distinctly (Kitty keyboard protocol); xfce4-terminal and terminator cannot. Run `/reload` after editing the file.
+
+---
+
+## auto-update.ts
+
+![auto-update](https://github.com/user-attachments/assets/16b9a2b2-3475-4861-8f93-b7703e875d73)
+
+Checks pi itself and the extension packages on TUI startup. When updates exist it runs the matching `pi update` command in a separate process, pipes stdout/stderr so nothing touches the terminal or the composer, and appends the result to the transcript as a custom entry (not sent to the LLM). With no updates or a failed check it stays silent.
+
+The pi check uses the same endpoint, User-Agent, timeout and gates as pi's own `Update Available` banner. A new pi version needs a restart (the running process keeps its loaded modules); updated packages are picked up by `/reload`. `/ext-update` runs it for everything, `/ext-update <package>` for one package. Installation is `pi update`'s decision, so non-npm setups need [`selfUpdateCommand`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/cli.md) in `settings.json`.
+
+| Env var | Default | Description |
+|---------|---------|-------------|
+| `PI_AUTO_UPDATE_EXTENSIONS` | `update` | `update` runs it, `check` only notifies, `off` skips the package check |
+| `PI_AUTO_UPDATE_PI` | `update` | Same three values for pi itself |
+| `PI_OFFLINE` / `PI_SKIP_VERSION_CHECK` | unset | Skip the startup check |
+
+---
+
+## theme-follow.ts
+
+On Windows Terminal (including WSL/ConPTY) and other terminals without `DECSET 2031`, pi's `system` theme does not follow live light/dark switches: user messages and the composer keep the startup palette while the rest of the UI changes. This extension fixes that.
+
+pi re-queries OSC 10/11/4 only on startup, `/reload`, or a `CSI ?997;1n|2n` report. Windows Terminal answers OSC 11 but never sends that report ([microsoft/terminal#18375](https://github.com/microsoft/terminal/issues/18375); [PR #20335](https://github.com/microsoft/terminal/pull/20335) rejected: apps should query `11;?` themselves).
+
+It polls the same color query every 3 seconds; when the answer changes it updates pi's live `terminalColors` in place and calls `setTheme("system")` to rebuild every token. Only active with `theme: "system"`.
+
+| Env var | Default | Description |
+|---------|---------|-------------|
+| `PI_THEME_FOLLOW` | unset | Set to `off` to disable |
+| `PI_THEME_FOLLOW_POLL_MS` | `3000` | Interval between queries (`0` disables) |
+| `PI_THEME_FOLLOW_DELAY_MS` | `2000` | Delay before the first query, so pi's startup query finishes first |
+| `PI_THEME_FOLLOW_TIMEOUT_MS` | `150` | Per-query timeout |
+| `PI_THEME_FOLLOW_DEBUG` | unset | `1` logs every poll instead of just switches |
+
+Start, stop and switch events go to `~/.pi/agent/tmp/theme-follow.log`.
+
+---
+
+## request-logger.ts
+
+Logs every provider request to `~/.pi/agent/requests/<session>/requests-<session>.log` — HTTP status, headers, token counts, model info and a **redacted** request body (message text, tool arguments, images and opaque encrypted payloads such as `bodyBase64` are replaced by their sizes), with sensitive query parameters and auth headers sanitized.
+
+Request bodies are the whole conversation, so they reach tens of megabytes once a few screenshots are in context. The logger therefore bounds its own cost: entries are written asynchronously (never blocking the TUI), bodies above the parse limit are not decoded/parsed at all, the redacted body is truncated, and a session log rotates at the size limit. Logs that already grew large can be deleted freely.
+
+| Env var | Default | Description |
+|---------|---------|-------------|
+| `PI_REQUEST_LOG_MAX_BODY_CHARS` | `32768` | Redacted body kept per request |
+| `PI_REQUEST_LOG_MAX_PARSE_MB` | `2` | Bodies above this are not decoded/parsed (size only) |
+| `PI_REQUEST_LOG_MAX_ENTRY_CHARS` | `262144` | Hard cap for one log entry |
+| `PI_REQUEST_LOG_MAX_MB` | `32` | Rotate the session log at this size (keeps one `.1` generation) |
+| `PI_REQUEST_LOG_DEBUG` | unset | `1` adds a lifecycle/stall timeline to the log |

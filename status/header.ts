@@ -110,32 +110,112 @@ export interface TokenStats {
     totalCacheWrite: number;
 }
 
+/** Cumulative stats plus the last request's cache rate, from one walk. */
+export interface SessionUsageSnapshot {
+    stats: TokenStats;
+    /** Cache read share of the last assistant request; null when unknown. */
+    lastCacheRate: number | null;
+}
+
+const EMPTY_USAGE_SNAPSHOT: SessionUsageSnapshot = {
+    stats: { totalInput: 0, totalOutput: 0, totalCacheRead: 0, totalCacheWrite: 0 },
+    lastCacheRate: null,
+};
+
+/**
+ * `getEntryCount()` landed after ReadonlySessionManager was defined, so it is
+ * not in the extension-facing type yet. It is the cheap probe we want: unlike
+ * `getEntries()` it does not copy the entry list.
+ */
+type CountableSessionManager = { getEntryCount?: () => number };
+
+interface UsageSnapshotCacheEntry {
+    /** Entry count the snapshot was computed from; -1 when it could not be probed. */
+    count: number;
+    snapshot: SessionUsageSnapshot;
+}
+
+// One slot per session manager: the header renders on every frame.
+const usageSnapshotCache = new WeakMap<object, UsageSnapshotCacheEntry>();
+
+/**
+ * Walk the session entries once, producing both the cumulative token stats and
+ * the last request's cache rate. A single forward pass keeps the last
+ * assistant message with usage as it goes, so the rate costs no second walk.
+ */
+function walkSessionUsage(entries: readonly any[]): SessionUsageSnapshot {
+    let totalInput = 0;
+    let totalOutput = 0;
+    let totalCacheRead = 0;
+    let totalCacheWrite = 0;
+    // The last assistant message with usage, as a forward pass leaves it.
+    let lastUsage: { input: number; cacheRead: number } | null = null;
+    for (const entry of entries) {
+        if (
+            entry.type === "message" &&
+            entry.message?.role === "assistant" &&
+            entry.message.usage
+        ) {
+            const u = entry.message.usage;
+            totalInput += u.input || 0;
+            totalOutput += u.output || 0;
+            totalCacheRead += u.cacheRead || 0;
+            totalCacheWrite += u.cacheWrite || 0;
+            lastUsage = { input: u.input || 0, cacheRead: u.cacheRead || 0 };
+        }
+    }
+    let lastCacheRate: number | null = null;
+    if (lastUsage) {
+        const denom = lastUsage.cacheRead + lastUsage.input;
+        lastCacheRate = denom === 0 ? null : lastUsage.cacheRead / denom;
+    }
+    return {
+        stats: { totalInput, totalOutput, totalCacheRead, totalCacheWrite },
+        lastCacheRate,
+    };
+}
+
+/**
+ * Cumulative token stats and cache rate for the session, recomputed only when
+ * the session grew.
+ *
+ * A session is append-only — entries are never modified or deleted, and a
+ * failed append pops the entry it just pushed — so the entry count identifies
+ * the whole list. Before this, every frame (the status header re-renders on
+ * each one) copied the entry list twice via `getEntries()` and walked it twice.
+ * Reusing the previous result while the input is unchanged is the same idea pi
+ * applies to unchanged transcript rows.
+ */
+export function sessionUsageSnapshot(ctx: ExtensionContext): SessionUsageSnapshot {
+    const manager = ctx.sessionManager as unknown as object & CountableSessionManager;
+    let count: number;
+    try {
+        count = typeof manager.getEntryCount === "function" ? manager.getEntryCount() : -1;
+    } catch {
+        /* session not ready */
+        return EMPTY_USAGE_SNAPSHOT;
+    }
+    if (count >= 0) {
+        const cached = usageSnapshotCache.get(manager);
+        if (cached && cached.count === count) return cached.snapshot;
+    }
+    let snapshot: SessionUsageSnapshot;
+    try {
+        snapshot = walkSessionUsage(ctx.sessionManager.getEntries());
+    } catch {
+        /* session not ready */
+        return EMPTY_USAGE_SNAPSHOT;
+    }
+    usageSnapshotCache.set(manager, { count, snapshot });
+    return snapshot;
+}
+
 /**
  * Compute cumulative token stats from ALL session entries,
  * mirroring pi's built-in footer logic exactly.
  */
 export function computeTokenStats(ctx: ExtensionContext): TokenStats {
-    let totalInput = 0;
-    let totalOutput = 0;
-    let totalCacheRead = 0;
-    let totalCacheWrite = 0;
-    try {
-        for (const entry of ctx.sessionManager.getEntries()) {
-            if (
-                entry.type === "message" &&
-                entry.message?.role === "assistant" &&
-                entry.message.usage
-            ) {
-                totalInput += entry.message.usage.input || 0;
-                totalOutput += entry.message.usage.output || 0;
-                totalCacheRead += entry.message.usage.cacheRead || 0;
-                totalCacheWrite += entry.message.usage.cacheWrite || 0;
-            }
-        }
-    } catch {
-        /* session not ready */
-    }
-    return { totalInput, totalOutput, totalCacheRead, totalCacheWrite };
+    return sessionUsageSnapshot(ctx).stats;
 }
 
 /**
@@ -143,27 +223,7 @@ export function computeTokenStats(ctx: ExtensionContext): TokenStats {
  * Returns null when there is no usage data or the denominator is zero.
  */
 export function computeLastCacheRate(ctx: ExtensionContext): number | null {
-    try {
-        const entries = ctx.sessionManager.getEntries();
-        for (let i = entries.length - 1; i >= 0; i--) {
-            const entry = entries[i];
-            if (
-                entry.type === "message" &&
-                entry.message?.role === "assistant" &&
-                entry.message.usage
-            ) {
-                const u = entry.message.usage;
-                const cr = u.cacheRead || 0;
-                const inp = u.input || 0;
-                const denom = cr + inp;
-                if (denom === 0) return null;
-                return cr / denom;
-            }
-        }
-    } catch {
-        /* session not ready */
-    }
-    return null;
+    return sessionUsageSnapshot(ctx).lastCacheRate;
 }
 
 // ── Right-side width budget (stable dir-mode decision) ──
@@ -185,7 +245,7 @@ function rightSideBudget(config: StatusLineConfig, contextWindow: number | undef
         const cw = formatTokens(contextWindow ?? 0);
         segs.push(4 + 1 + cw.length + 1 + cw.length); // "100% X/Y"
     }
-    if (config.tokenSpeed) segs.push(44); // "~≈9999 t/s TTFT 999.9s (wait 999s)"
+    if (config.tokenSpeed) segs.push(32); // "~≈9999 t/s TTFT 999.9s"
     if (config.tokenStats) segs.push(26); // "↑9999k ↓9999k R9999k W9999k"
     if (segs.length === 0) return 0;
     // 段间分隔符 + 与左侧之间的分隔符
@@ -213,20 +273,22 @@ export function buildStatusHeader(
 ): string[] {
     const sep = theme.fg("borderMuted", " \u2502 ");
 
-    // ── Expensive session-wide computation, done ONCE per render ──
+    // ── Session usage, computed at most once per render ──
     //
-    // computeTokenStats walks ALL session entries. It must NOT run inside
-    // the candidate loop below — each extra walk triples the per-render
-    // cost and pins the event loop on long sessions.
-    const stats = (config.tokenStats || config.cacheRate)
-        ? computeTokenStats(ctx)
+    // sessionUsageSnapshot() walks ALL session entries, but only when the
+    // session grew: on every other frame it reuses the previous result (see
+    // its doc comment). It must NOT run inside the candidate loop below —
+    // each extra walk triples the per-render cost on long sessions.
+    const usage = (config.tokenStats || config.cacheRate)
+        ? sessionUsageSnapshot(ctx)
         : null;
+    const stats = usage ? usage.stats : null;
     const hasUsageData = stats
         ? stats.totalInput > 0 || stats.totalCacheRead > 0
         : false;
     const lastRate =
         config.cacheRate && stats && hasUsageData
-            ? computeLastCacheRate(ctx)
+            ? usage!.lastCacheRate
             : null;
 
     // ── Working directory: longest → shortest candidates ──
@@ -377,8 +439,7 @@ export function buildStatusHeader(
                     ? `\u{F04C5} ${tpsPrefix}${tps.toFixed(0)} t/s`
                     : "";
                 if (config.ttft && ttft > 0) {
-                    const wait = data.tokenSpeedEngine.waitSec;
-                    const ttftStr = `TTFT ${ttft.toFixed(1)}s${wait >= 1 ? ` (wait ${wait.toFixed(0)}s)` : ""}`;
+                    const ttftStr = `TTFT ${ttft.toFixed(1)}s`;
                     speedStr = speedStr.length > 0 ? `${speedStr} ${ttftStr}` : ttftStr;
                 }
                 if (speedStr.length > 0) parts.push(theme.fg("accent", speedStr));

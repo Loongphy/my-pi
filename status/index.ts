@@ -421,9 +421,10 @@ function startWorkingMessage(ctx: ExtensionContext, state: AppState) {
     // cleared. Fired every second (and on every tool_execution_start) this
     // fights pi's indicator state machine and drives a near-continuous
     // render loop. Because every render recomputes the status header — which
-    // walks all session entries (computeTokenStats x2 + computeLastCacheRate)
-    // plus getContextUsage() — the event loop gets pinned on long sessions
-    // and the TUI becomes unresponsive ("卡死"). Letting pi own the loader
+    // walks all session entries (sessionUsageSnapshot: once per changed
+    // session now, still O(entries), plus getContextUsage()) — the event loop
+    // gets pinned on long sessions and the TUI becomes unresponsive ("卡死").
+    // Letting pi own the loader
     // and only updating the text removes the conflict entirely.
     ctx.ui.setWorkingMessage(formatDuration(Date.now() - state.agentStartMs, "Working for"));
     // Pick up / drop qoder queue-row ownership on the slow path too (the
@@ -896,7 +897,7 @@ export default function (pi: ExtensionAPI) {
    * Preferred contract (`pi.timing`):
    *   details: {
    *     schema: 1,
-   *     ttft_ms, decode_ms, turn_ms, queue_ms,
+   *     ttft_ms, decode_ms, turn_ms,
    *     output_tokens, tps, tps_kind: "decode" | "turn",
    *     complete
    *   }
@@ -932,7 +933,6 @@ export default function (pi: ExtensionAPI) {
       const turnMs = finiteTiming(fields.turn_ms) ??
         finiteTiming(fields.total_ms) ??
         finiteTiming(fields.server_total_ms);
-      const queueMs = finiteTiming(fields.queue_ms) ?? finiteTiming(fields.wait_ms);
       const outputTokens = finiteTiming(fields.output_tokens);
       const tps = finiteTiming(fields.tps);
 
@@ -949,7 +949,6 @@ export default function (pi: ExtensionAPI) {
         tpsKind: kind,
         decodeMs,
         turnMs,
-        queueMs,
         outputTokens,
         complete: typeof fields.complete === "boolean" ? fields.complete : undefined,
       };
@@ -1002,14 +1001,8 @@ export default function (pi: ExtensionAPI) {
   pi.on("before_provider_request", async () => {
     state.tokenSpeedEngine.beginRequest();
     // message_start arrives after response headers for built-in providers; the
-    // wait we want to display begins here, so tick from this point as well.
+    // TTFT we want to display begins here, so tick from this point as well.
     ensureTtftTimer();
-  });
-
-  pi.on("after_provider_response", async (event) => {
-    if (event.status >= 200 && event.status < 300) {
-      state.tokenSpeedEngine.recordResponse();
-    }
   });
 
   pi.on("message_start", async (event) => {
