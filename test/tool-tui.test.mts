@@ -26,7 +26,13 @@ import {
 } from "../tool-tui.ts";
 import toolTui from "../tool-tui.ts";
 import { SkillInvocationMessageComponent, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
-import { Container } from "@earendil-works/pi-tui";
+import { Container, Spacer, Text, TuiAltScreen } from "@earendil-works/pi-tui";
+
+const chatViewportModuleUrl = new URL(
+	"../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/chat-viewport.js",
+	import.meta.url,
+).href;
+const { createChatViewport }: any = await import(chatViewportModuleUrl);
 
 // ToolExecutionComponent's internal theme singleton must be initialized,
 // exactly as pi does at startup.
@@ -1411,7 +1417,7 @@ function markNativeShell(shell: any) {
 	vpPanels[2]!.component.handleInput("\x1b");
 	await settle();
 
-	// Dynamic footer labels + ^⇧ F spacing (tools + thoughts, then tools only)
+	// Dynamic footer labels + ctrl+shift+F spacing (tools + thoughts, then tools only)
 	{
 		const footerChat = new Container();
 		vpTui.children = [footerChat];
@@ -1437,8 +1443,8 @@ function markNativeShell(shell: any) {
 		const ftPanel = vpPanels[vpPanels.length - 1]!.component;
 		const f1 = visible(ftFooter.render(120))[1] ?? "";
 		check(
-			"ViewportTUI footer renders ^⇧ F find without overlap and initial action verbs",
-			f1.includes("^⇧ F find") && !f1.includes("^⇧F") && f1.includes("e expand tools") && f1.includes("t hide thinking"),
+			"ViewportTUI footer renders ctrl+shift+F find without overlap and initial action verbs",
+			f1.includes("ctrl+shift+F find") && f1.includes("e expand tools") && f1.includes("t hide thinking"),
 			f1,
 		);
 		ftPanel.handleInput("e");
@@ -2131,7 +2137,8 @@ function markNativeShell(shell: any) {
 	check(
 		"parseToolLiveCommandArgs handles inline/widget/off/lines/auto/status",
 		JSON.stringify(parseToolLiveCommandArgs("widget 8")) === JSON.stringify({ kind: "set", patch: { liveMode: "widget", liveMaxLines: 8 } }) &&
-			JSON.stringify(parseToolLiveCommandArgs("lines 99")) === JSON.stringify({ kind: "set", patch: { liveMaxLines: 30 } }) &&
+			JSON.stringify(parseToolLiveCommandArgs("lines 50")) === JSON.stringify({ kind: "set", patch: { liveMaxLines: 50 } }) &&
+			JSON.stringify(parseToolLiveCommandArgs("lines 999")) === JSON.stringify({ kind: "set", patch: { liveMaxLines: 100 } }) &&
 			JSON.stringify(parseToolLiveCommandArgs("lines auto")) === JSON.stringify({ kind: "set", patch: { liveMaxLines: undefined } }) &&
 			parseToolLiveCommandArgs("status").kind === "status",
 	);
@@ -2469,6 +2476,350 @@ function markNativeShell(shell: any) {
 		// Clean up running tool timer
 		imgNext.updateResult({ content: [{ type: "text", text: "done" }], isError: false }, false);
 		imgChat.render(80);
+	}
+
+	// 8. Live drawer thinking height expansion (maxLines - 1 with 1 prior tool) and bottom-up displacement
+	{
+		let idleFlag = false;
+		const thinkCtx: any = {
+			hasUI: true,
+			isIdle: () => idleFlag,
+			ui: liveCtx.ui,
+		};
+		for (const handler of eventHandlers.session_start ?? []) handler({}, thinkCtx);
+		for (const handler of eventHandlers.agent_start ?? []) handler({}, thinkCtx);
+		setToolLiveConfig({ liveMode: "inline", liveMaxLines: 6 }, false);
+
+		const tChat = new Container();
+		liveUi.children = [tChat];
+
+		// Three completed prior tools
+		const pt1: any = new ToolExecutionComponent("bash", `call-${++seq}`, { command: "prior-1" }, {}, liveRendererFor("bash"), liveUi, "/tmp");
+		const pt2: any = new ToolExecutionComponent("bash", `call-${++seq}`, { command: "prior-2" }, {}, liveRendererFor("bash"), liveUi, "/tmp");
+		const pt3: any = new ToolExecutionComponent("bash", `call-${++seq}`, { command: "prior-3" }, {}, liveRendererFor("bash"), liveUi, "/tmp");
+		for (const t of [pt1, pt2, pt3]) {
+			tChat.addChild(t);
+			t.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+		}
+
+		// 8a. Short streaming thinking keeps preceding tools while filling below them
+		const streamA = fakeAssistant(tChat, [], {
+			role: "assistant",
+			stopReason: "toolUse",
+			content: [{ type: "thinking", thinking: "thought-1\nthought-2" }],
+		});
+		streamA.isStreaming = true;
+		const shortLines = visible(tChat.render(80));
+		check(
+			"short streaming thinking shows prior tools + thinking lines without collapsing",
+			shortLines.length === 6 && // 1 summary + 3 prior + 2 thinking
+				shortLines[1]!.includes("prior-1") &&
+				shortLines[3]!.includes("prior-3") &&
+				shortLines[4]!.includes("◆ thought-1") &&
+				shortLines[5]!.includes("thought-2"),
+			shortLines.join(" | "),
+		);
+
+		// 8b. Long streaming thinking expands to maxLines - 1 (5 lines) with 1 prior tool row pinned at top
+		streamA.lastMessage.content[0].thinking = Array.from({ length: 10 }, (_, i) => `thought-${i + 1}`).join("\n");
+		const longLines = visible(tChat.render(80));
+		check(
+			"long streaming thinking occupies maxLines - 1 rows with 1 prior tool row above",
+			longLines.length === 7 && // 1 summary + 6 drawer lines
+				longLines[1]!.includes("prior-3") &&
+				!longLines.some((l) => l.includes("prior-2")) &&
+				longLines[2]!.includes("◆ thought-6") &&
+				longLines[6]!.includes("thought-10"),
+			longLines.join(" | "),
+		);
+
+		// 8c. After thinking finishes, subsequent tool calls displace thinking lines one by one from the bottom up
+		streamA.isStreaming = false;
+		streamA.lastMessage.content.push({ type: "toolCall", name: "bash" });
+		const nt1: any = new ToolExecutionComponent("bash", `call-${++seq}`, { command: "next-1" }, {}, liveRendererFor("bash"), liveUi, "/tmp");
+		tChat.addChild(nt1);
+		nt1.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+		const after1 = visible(tChat.render(80));
+		check(
+			"first tool after finished thinking shifts prior tool off and occupies bottom row",
+			after1.length === 7 &&
+				!after1.some((l) => l.includes("prior-3")) &&
+				after1[1]!.includes("◆ thought-6") &&
+				after1[5]!.includes("thought-10") &&
+				after1[6]!.includes("next-1"),
+			after1.join(" | "),
+		);
+
+		const nt2: any = new ToolExecutionComponent("bash", `call-${++seq}`, { command: "next-2" }, {}, liveRendererFor("bash"), liveUi, "/tmp");
+		tChat.addChild(nt2);
+		nt2.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+		const after2 = visible(tChat.render(80));
+		check(
+			"second tool displaces top thinking line and moves ◆ marker onto the new topmost visible thinking line",
+			after2.length === 7 &&
+				!after2.some((l) => l.includes("thought-6")) &&
+				after2[1]!.includes("◆ thought-7") &&
+				after2[4]!.includes("thought-10") &&
+				after2[5]!.includes("next-1") &&
+				after2[6]!.includes("next-2"),
+			after2.join(" | "),
+		);
+
+		// Add tools 3, 4, 5 -> only 1 line remains for thinking, so it folds into 1-line `▸ thinking:` form
+		for (const n of [3, 4, 5]) {
+			const nt: any = new ToolExecutionComponent("bash", `call-${++seq}`, { command: `next-${n}` }, {}, liveRendererFor("bash"), liveUi, "/tmp");
+			tChat.addChild(nt);
+			nt.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+		}
+		const after5 = visible(tChat.render(80));
+		check(
+			"when displaced down to 1 remaining row, finished thinking folds to collapsed ▸ thinking: line",
+			after5.length === 7 &&
+				after5[1]!.includes("▸ thinking: thought-1") &&
+				after5[2]!.includes("next-1") &&
+				after5[6]!.includes("next-5"),
+			after5.join(" | "),
+		);
+
+		// Add tool 6 -> thinking completely displaced out of the 6-line drawer
+		const nt6: any = new ToolExecutionComponent("bash", `call-${++seq}`, { command: "next-6" }, {}, liveRendererFor("bash"), liveUi, "/tmp");
+		tChat.addChild(nt6);
+		nt6.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+		const after6 = visible(tChat.render(80));
+		check(
+			"sixth tool fully displaces the thinking block out of the 6-line drawer",
+			after6.length === 7 &&
+				!after6.some((l) => l.includes("thinking")) &&
+				after6[1]!.includes("next-1") &&
+				after6[6]!.includes("next-6"),
+			after6.join(" | "),
+		);
+
+		// 8d. A new thinking block later in the run takes maxLines - 1 below next-6 (1 prior tool)
+		const streamB = fakeAssistant(tChat, [], {
+			role: "assistant",
+			stopReason: "stop",
+			content: [{ type: "thinking", thinking: Array.from({ length: 8 }, (_, i) => `second-${i + 1}`).join("\n") }],
+		});
+		streamB.isStreaming = true;
+		const secondThinkLines = visible(tChat.render(80));
+		check(
+			"new streaming thinking block pins latest tool (next-6) on top and fills remaining maxLines - 1 rows",
+			secondThinkLines.length === 7 &&
+				secondThinkLines[1]!.includes("next-6") &&
+				secondThinkLines[2]!.includes("◆ second-4") &&
+				secondThinkLines[6]!.includes("second-8"),
+			secondThinkLines.join(" | "),
+		);
+
+		// 8e. Settling collapses the whole group back to 1 summary line
+		idleFlag = true;
+		streamB.isStreaming = false;
+		for (const handler of eventHandlers.agent_end ?? []) handler({}, thinkCtx);
+		const settledThinkLines = visible(tChat.render(80));
+		check(
+			"settling collapses the whole group back to 1 summary line",
+			settledThinkLines.length === 1 && settledThinkLines[0]!.startsWith("+ 9 commands, 2 thoughts"),
+			settledThinkLines.join(" | "),
+		);
+
+		// 8f. Single-paragraph long thinking wraps cleanly across full budget (not stuck at 2 lines)
+		const wrapChat = new Container();
+		const paraA = fakeAssistant(wrapChat, [], {
+			role: "assistant",
+			stopReason: "toolUse",
+			content: [
+				{
+					type: "thinking",
+					thinking: Array.from({ length: 40 }, (_, i) => `segment${String(i + 1).padStart(2, "0")}`).join(" "),
+				},
+			],
+		});
+		paraA.isStreaming = true;
+		const paraT: any = new ToolExecutionComponent("bash", `call-${++seq}`, { command: "wrap-cmd" }, {}, liveRendererFor("bash"), liveUi, "/tmp");
+		wrapChat.addChild(paraT);
+		paraT.updateResult({ content: [{ type: "text", text: "running" }], isError: false }, true);
+		const paraRun = runAround(wrapChat.children, 1);
+		const paraDrawer = visible(buildLiveDrawerLines(paraRun, wrapChat.children, panelTheme, 40, 6));
+		check(
+			"long single-paragraph thinking wraps to fill maxLines - 1 above trailing tool instead of capping at 2 lines",
+			paraDrawer.length === 6 &&
+				paraDrawer[0]!.includes("◆ ") &&
+				paraDrawer[4]!.includes("segment40") &&
+				paraDrawer[5]!.includes("wrap-cmd"),
+			paraDrawer.join(" | "),
+		);
+
+		paraT.updateResult({ content: [{ type: "text", text: "done" }], isError: false }, false);
+		setToolLiveConfig({ liveMode: "inline", liveMaxLines: undefined }, false);
+	}
+
+	// 9. Fullscreen TuiAltScreen + createChatViewport: unscrolled live drawer grows past remaining blank space up to 50 lines
+	{
+		const mockTerm: any = {
+			columns: 100,
+			rows: 30,
+			start() {},
+			stop() {},
+			write() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			moveBy() {},
+			setTitle() {},
+		};
+		const altTui = new TuiAltScreen(mockTerm, false);
+		const docContainer = new Container();
+		const fsChat = new Container();
+		docContainer.addChild(fsChat);
+
+		const pendingMessages = new Container();
+		const status = new Container();
+		status.addChild(new Text("", 0, 0));
+		status.addChild(new Text(" Working for 10s", 0, 0));
+		const widgetsAbove = new Container();
+		widgetsAbove.addChild(new Spacer(1));
+		widgetsAbove.addChild(new Text(" status-header", 0, 0));
+		const editor = new Container();
+		editor.addChild(new Text("", 0, 0));
+		editor.addChild(new Text("> ", 0, 0));
+		const footer = new Container();
+
+		const vp = createChatViewport({
+			document: docContainer,
+			pendingMessages,
+			status,
+			widgetsAbove,
+			editor,
+			footer,
+		});
+		altTui.addChild(docContainer);
+		altTui.setLayoutRoot(vp.root);
+		altTui.start();
+
+		const fsTools: any[] = [];
+		let fsIdle = false;
+		const fsCtx: any = {
+			hasUI: true,
+			isIdle: () => fsIdle,
+			ui: liveCtx.ui,
+		};
+		try {
+			for (const handler of eventHandlers.session_start ?? []) handler({}, fsCtx);
+			for (const handler of eventHandlers.agent_start ?? []) handler({}, fsCtx);
+			setToolLiveConfig({ liveMode: "inline", liveMaxLines: 50 }, false);
+
+			for (let i = 1; i <= 10; i++) {
+				fsChat.addChild(new Text(`prior msg ${i}`, 0, 0));
+			}
+			altTui.renderNow();
+
+			check(
+				"fullscreen viewport starts unscrolled with 14 blank rows below prior messages",
+				vp.transcript.viewportHeight === 24 &&
+					vp.transcript.scrollTop === 0 &&
+					vp.transcript.isFollowingEnd === true,
+				`vh=${vp.transcript.viewportHeight}, scrollTop=${vp.transcript.scrollTop}, following=${vp.transcript.isFollowingEnd}`,
+			);
+
+			const fsAssistant = fakeAssistant(fsChat, [], {
+				role: "assistant",
+				stopReason: "toolUse",
+				content: [
+					{
+						type: "thinking",
+						thinking: Array.from({ length: 8 }, (_, i) => `fs-thought-${i + 1}`).join("\n"),
+					},
+				],
+			});
+			fsAssistant.isStreaming = false;
+
+			// 10 prior + 1 blank + 1 summary + (8 thinking + 1 tool) = 21 rows <= 24 viewportHeight
+			const tFirst: any = new ToolExecutionComponent(
+				"bash",
+				`call-${++seq}`,
+				{ command: "fs-cmd-1" },
+				{},
+				liveRendererFor("bash"),
+				altTui,
+				"/tmp",
+			);
+			fsChat.addChild(tFirst);
+			fsTools.push(tFirst);
+			altTui.renderNow();
+			check(
+				"while drawer fits within remaining blank rows, scrollTop stays 0",
+				vp.transcript.scrollTop === 0 && vp.transcript.isFollowingEnd === true,
+				`scrollTop=${vp.transcript.scrollTop}, contentH=${docContainer.render(100).length}`,
+			);
+
+			// Grow drawer to 20 lines (8 thinking + 12 tools), exceeding the 14 remaining blank rows
+			for (let i = 2; i <= 12; i++) {
+				fsTools[fsTools.length - 1]!.updateResult({ content: [{ type: "text", text: "ok" }], isError: false }, false);
+				const nextT: any = new ToolExecutionComponent(
+					"bash",
+					`call-${++seq}`,
+					{ command: `fs-cmd-${i}` },
+					{},
+					liveRendererFor("bash"),
+					altTui,
+					"/tmp",
+				);
+				fsChat.addChild(nextT);
+				fsTools.push(nextT);
+			}
+			altTui.renderNow();
+			const contentH20 = docContainer.render(100).length;
+			const screen20 = visible(altTui.getScreenLines());
+			check(
+				"drawer at 20 lines pushes prior messages upward instead of clipping in remaining blank space",
+				vp.transcript.isFollowingEnd === true &&
+					contentH20 === 10 + 2 + 20 &&
+					vp.transcript.scrollTop === contentH20 - vp.transcript.viewportHeight &&
+					!screen20.some((l) => l.trim() === "prior msg 1") &&
+					screen20.some((l) => l.includes("fs-cmd-12")),
+				`contentH=${contentH20}, scrollTop=${vp.transcript.scrollTop}, vh=${vp.transcript.viewportHeight}`,
+			);
+
+			// Grow drawer up to full 50 lines (not capped at 30)
+			for (let i = 13; i <= 55; i++) {
+				fsTools[fsTools.length - 1]!.updateResult({ content: [{ type: "text", text: "ok" }], isError: false }, false);
+				const nextT: any = new ToolExecutionComponent(
+					"bash",
+					`call-${++seq}`,
+					{ command: `fs-cmd-${i}` },
+					{},
+					liveRendererFor("bash"),
+					altTui,
+					"/tmp",
+				);
+				fsChat.addChild(nextT);
+				fsTools.push(nextT);
+			}
+			altTui.renderNow();
+			const contentH50 = docContainer.render(100).length;
+			const screen50 = visible(altTui.getScreenLines());
+			check(
+				"unscrolled fullscreen drawer reaches full 50-line cap and scrolls transcript cleanly",
+				vp.transcript.isFollowingEnd === true &&
+					contentH50 === 10 + 2 + 50 &&
+					vp.transcript.scrollTop === contentH50 - vp.transcript.viewportHeight &&
+					screen50.some((l) => l.includes("fs-cmd-55")) &&
+					!screen50.some((l) => l.includes("prior msg")),
+				`contentH=${contentH50}, scrollTop=${vp.transcript.scrollTop}, vh=${vp.transcript.viewportHeight}`,
+			);
+		} finally {
+			fsIdle = true;
+			for (const t of fsTools) {
+				t.updateResult({ content: [{ type: "text", text: "done" }], isError: false }, false);
+			}
+			for (const handler of eventHandlers.agent_end ?? []) handler({}, fsCtx);
+			altTui.renderNow();
+			altTui.stop();
+			setToolLiveConfig({ liveMode: "inline", liveMaxLines: undefined }, false);
+		}
 	}
 
 	for (const handler of eventHandlers.session_shutdown ?? []) handler({}, liveCtx);

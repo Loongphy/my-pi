@@ -140,7 +140,7 @@ const DEFAULT_LIVE_MODE: ToolLiveMode = "inline";
 const DEFAULT_INLINE_MAX_LINES = 12;
 const DEFAULT_WIDGET_MAX_LINES = 6;
 const MIN_LIVE_MAX_LINES = 2;
-const MAX_LIVE_MAX_LINES = 30;
+const MAX_LIVE_MAX_LINES = 100;
 const LIVE_WIDGET_KEY = "tool-tui-live";
 let toolTuiConfigPath = process.env.PI_TOOL_TUI_CONFIG_PATH || join(homedir(), ".pi", "agent", "tool-tui-config.json");
 
@@ -786,12 +786,16 @@ function runContentSignature(
 	for (const a of run.assistants) {
 		const content = a?.lastMessage?.content;
 		const aid = assistantIdOf(a);
+		const streamingBit = a?.isStreaming === true || a?.isPartial === true ? 1 : 0;
+		h = (Math.imul(h, 31) + streamingBit + (Array.isArray(content) ? content.length * 3 : 0)) >>> 0;
 		if (Array.isArray(content)) {
 			for (let bi = 0; bi < content.length; bi++) {
 				const b = content[bi];
 				if (b?.type === "thinking" && typeof b.thinking === "string") {
 					const collapsed = state.collapsedThoughts.has(`t:${aid}:${bi}`) ? 1 : 0;
-					h = (Math.imul(h, 33) + b.thinking.length * 13 + collapsed) >>> 0;
+					const len = b.thinking.length;
+					const tailChar = len > 0 ? b.thinking.charCodeAt(len - 1) : 0;
+					h = (Math.imul(h, 33) + len * 13 + tailChar * 7 + collapsed) >>> 0;
 				}
 			}
 		}
@@ -895,14 +899,14 @@ function formatDetailFooterHints(
 			"↑↓/Wheel",
 			...(hasTools ? [toolAction] : []),
 			...(hasThoughts ? [thoughtAction] : []),
-			...(includeFind ? ["^⇧ F find"] : []),
+			...(includeFind ? ["ctrl+shift+F find"] : []),
 			"ctrl+o/Esc close",
 		].join(" · "),
 		[
 			"Click tool",
 			...(hasTools ? [toolAction] : []),
 			...(hasThoughts ? [thoughtAction] : []),
-			...(includeFind ? ["^⇧ F find"] : []),
+			...(includeFind ? ["ctrl+shift+F find"] : []),
 			"ctrl+o/Esc",
 		].join(" · "),
 		[
@@ -3142,42 +3146,72 @@ function findActiveRunningGroup(): { run: RunInfo; siblings: readonly any[]; hea
 	return undefined;
 }
 
-function buildLiveThinkingLines(
-	thinking: string,
-	isStreamingBlock: boolean,
+type LiveDrawerEntry =
+	| { kind: "line"; text: string }
+	| { kind: "thinking"; nonEmpty: string[]; isStreaming: boolean };
+
+function formatCollapsedThinkingLine(
+	firstLine: string,
 	theme: Theme | undefined,
 	innerWidth: number,
+): string {
+	return truncateToWidth(
+		`${themeFg(theme, "muted", "▸ thinking:")} ${themeItalic(theme, themeFg(theme, "muted", firstLine))}`,
+		innerWidth,
+		"",
+	);
+}
+
+function formatExpandedThinkingLines(
+	wrappedTail: readonly string[],
+	theme: Theme | undefined,
 ): string[] {
-	const trimmed = thinking.trim();
-	if (!trimmed) return [];
-	const nonEmpty = trimmed
-		.split("\n")
-		.map((line) => line.trim())
-		.filter((line) => line.length > 0);
-	if (nonEmpty.length === 0) return [];
-	if (isStreamingBlock) {
-		const contentWidth = Math.max(10, innerWidth - 2);
-		const wrapped = wrapTextWithAnsi(nonEmpty.slice(-4).join(" "), contentWidth);
-		const tail = wrapped.slice(-2);
-		const out: string[] = [];
-		for (let i = 0; i < tail.length; i++) {
-			const prefix = i === 0 ? `${themeFg(theme, "muted", "◆")} ` : "  ";
-			out.push(`${prefix}${themeItalic(theme, themeFg(theme, "thinkingText", tail[i]!))}`);
-		}
-		return out;
+	const out: string[] = [];
+	for (let i = 0; i < wrappedTail.length; i++) {
+		const prefix = i === 0 ? `${themeFg(theme, "muted", "◆")} ` : "  ";
+		out.push(`${prefix}${themeItalic(theme, themeFg(theme, "thinkingText", wrappedTail[i]!))}`);
 	}
-	return [
-		truncateToWidth(
-			`${themeFg(theme, "muted", "▸ thinking:")} ${themeItalic(theme, themeFg(theme, "muted", nonEmpty[0]!))}`,
-			innerWidth,
-			"",
-		),
-	];
+	return out;
+}
+
+/**
+ * Wrap only the tail of a thinking block needed to fill `maxLines` visual rows,
+ * walking backwards across non-empty lines so long reasoning traces stay O(maxLines).
+ */
+function wrapLiveThinkingTail(
+	nonEmpty: readonly string[],
+	contentWidth: number,
+	maxLines: number,
+): string[] {
+	const limit = Math.max(1, maxLines);
+	const chunksRev: string[][] = [];
+	let collected = 0;
+	for (let i = nonEmpty.length - 1; i >= 0 && collected < limit; i--) {
+		const line = nonEmpty[i]!;
+		const remaining = limit - collected;
+		const maxChars = Math.max(256, remaining * contentWidth * 4);
+		const chunk = line.length > maxChars ? line.slice(-maxChars) : line;
+		const wrapped = wrapTextWithAnsi(chunk, contentWidth);
+		if (wrapped.length === 0) continue;
+		chunksRev.push(wrapped);
+		collected += wrapped.length;
+	}
+	const combined: string[] = [];
+	for (let i = chunksRev.length - 1; i >= 0; i--) {
+		for (const line of chunksRev[i]!) combined.push(line);
+	}
+	return combined.length > limit ? combined.slice(-limit) : combined;
 }
 
 /**
  * Build chronological live-stream lines for an active running group, capped at
  * `maxLines` (rolling newest tail) and framed with a quiet left rail `│`.
+ *
+ * The latest thinking block expands to fill the available drawer height —
+ * keeping at most 1 preceding row above it once thinking grows past `maxLines - 1`
+ * (or all `maxLines` when no preceding row exists). After thinking ends,
+ * subsequent tool calls displace its lines one by one from the bottom up until
+ * only a single row remains, at which point it folds to `▸ thinking: ...`.
  */
 export function buildLiveDrawerLines(
 	run: RunInfo,
@@ -3188,13 +3222,14 @@ export function buildLiveDrawerLines(
 ): string[] {
 	const safeWidth = Math.max(20, width);
 	const innerWidth = Math.max(16, safeWidth - 3);
+	const contentWidth = Math.max(10, innerWidth - 2);
 	const items = [...run.assistants, ...run.members]
 		.map((c) => ({ c, i: siblings.indexOf(c) }))
 		.filter((x) => x.i >= 0)
 		.sort((a, b) => a.i - b.i)
 		.map((x) => x.c);
 
-	const rawLines: string[] = [];
+	const entries: LiveDrawerEntry[] = [];
 	for (const item of items) {
 		if (isToolTuiRow(item)) {
 			const lines = renderToolItemLines(item, false, innerWidth);
@@ -3202,14 +3237,15 @@ export function buildLiveDrawerLines(
 				if (isTerminalImageLine(line)) continue;
 				const stripped = line.replace(/\s+$/, "");
 				const compact = stripped.startsWith(" ") ? stripped.slice(1) : stripped;
-				if (compact) rawLines.push(compact);
+				if (compact) entries.push({ kind: "line", text: compact });
 			}
 		} else if (isSkillInvocation(item)) {
 			const name = skillNameOf(item);
 			if (name) {
-				rawLines.push(
-					`${themeFg(theme, "success", "✓")} ${themeFg(theme, "accent", themeBold(theme, `skills:${name}`))}`,
-				);
+				entries.push({
+					kind: "line",
+					text: `${themeFg(theme, "success", "✓")} ${themeFg(theme, "accent", themeBold(theme, `skills:${name}`))}`,
+				});
 			}
 		} else {
 			const content = item?.lastMessage?.content;
@@ -3229,15 +3265,66 @@ export function buildLiveDrawerLines(
 			for (let bi = 0; bi < content.length; bi++) {
 				const b = content[bi];
 				if (b?.type === "thinking" && typeof b.thinking === "string" && b.thinking.trim()) {
-					const isStreamingBlock = assistantStreaming && bi === lastThinkingIdx && !hasLaterNonThinking;
-					rawLines.push(...buildLiveThinkingLines(b.thinking, isStreamingBlock, theme, innerWidth));
+					const nonEmpty = b.thinking
+						.trim()
+						.split("\n")
+						.map((line: string) => line.trim())
+						.filter((line: string) => line.length > 0);
+					if (nonEmpty.length === 0) continue;
+					const isStreaming = assistantStreaming && bi === lastThinkingIdx && !hasLaterNonThinking;
+					entries.push({ kind: "thinking", nonEmpty, isStreaming });
 				}
 			}
 		}
 	}
 
 	const cap = Math.max(1, maxLines);
-	const tail = rawLines.length > cap ? rawLines.slice(-cap) : rawLines;
+	let lastThinkingEntryIdx = -1;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		if (entries[i]!.kind === "thinking") {
+			lastThinkingEntryIdx = i;
+			break;
+		}
+	}
+
+	let tail: string[];
+	if (lastThinkingEntryIdx < 0) {
+		const rawLines = entries.map((e) => (e as { kind: "line"; text: string }).text);
+		tail = rawLines.length > cap ? rawLines.slice(-cap) : rawLines;
+	} else {
+		const priorLines: string[] = [];
+		for (let i = 0; i < lastThinkingEntryIdx; i++) {
+			const e = entries[i]!;
+			if (e.kind === "line") {
+				priorLines.push(e.text);
+			} else {
+				priorLines.push(formatCollapsedThinkingLine(e.nonEmpty[0]!, theme, innerWidth));
+			}
+		}
+		const afterLines: string[] = [];
+		for (let i = lastThinkingEntryIdx + 1; i < entries.length; i++) {
+			const e = entries[i]!;
+			if (e.kind === "line") afterLines.push(e.text);
+		}
+		if (afterLines.length >= cap) {
+			tail = afterLines.slice(-cap);
+		} else {
+			const lastThinking = entries[lastThinkingEntryIdx] as Extract<LiveDrawerEntry, { kind: "thinking" }>;
+			const isActivelyStreaming = lastThinking.isStreaming && afterLines.length === 0;
+			const spaceBeforeAfter = cap - afterLines.length;
+			const reservePrior = priorLines.length > 0 && cap > 1 ? 1 : 0;
+			const maxThinkingBudget = Math.min(spaceBeforeAfter, Math.max(1, cap - reservePrior));
+			const wrapped = wrapLiveThinkingTail(lastThinking.nonEmpty, contentWidth, maxThinkingBudget);
+			const thinkingLines =
+				!isActivelyStreaming && wrapped.length <= 1
+					? [formatCollapsedThinkingLine(lastThinking.nonEmpty[0]!, theme, innerWidth)]
+					: formatExpandedThinkingLines(wrapped, theme);
+			const priorSlots = Math.max(0, spaceBeforeAfter - thinkingLines.length);
+			const visiblePrior = priorSlots > 0 ? priorLines.slice(-priorSlots) : [];
+			tail = [...visiblePrior, ...thinkingLines, ...afterLines];
+		}
+	}
+
 	const rail = themeFg(theme, "borderMuted", "│");
 	return tail.map((line) => {
 		const framed = truncateToWidth(` ${rail} ${line}`, safeWidth, "");
@@ -4305,7 +4392,7 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 				if (action.kind === "invalid") {
-					ctx?.ui?.notify?.("Usage: /tool-live [inline|widget|off|lines <2-30|auto>]", "warning");
+					ctx?.ui?.notify?.("Usage: /tool-live [inline|widget|off|lines <2-100|auto>]", "warning");
 					return;
 				}
 				if (action.kind === "select") {
