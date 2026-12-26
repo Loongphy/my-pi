@@ -63,7 +63,8 @@ A status bar suite, loaded globally as a full package by default (`"./status/"` 
 | statusline | `/statusline` config command |
 | parts/ | Standalone entry points for loading only selected pieces |
 
-### Loading only parts of `status`
+<details>
+<summary><h3>Loading only parts of <code>status</code></h3></summary>
 
 `header.ts`, `tps.ts`, `git.ts`, `title.ts`, `statusline.ts`, and `timing-protocol.ts` inside `status/` are helper/library modules and cannot be loaded directly as plugins. To run just one piece or a few pieces of `status`, use the entries under `status/parts/`:
 
@@ -89,6 +90,8 @@ Example — from an installed `my-pi` package, load just the status header (keep
   ]
 }
 ```
+
+</details>
 
 ---
 
