@@ -19,6 +19,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import {
+	getAgentDir,
 	SkillInvocationMessageComponent,
 	ToolExecutionComponent,
 	type ExtensionAPI,
@@ -142,10 +143,10 @@ const DEFAULT_WIDGET_MAX_LINES = 6;
 const MIN_LIVE_MAX_LINES = 2;
 const MAX_LIVE_MAX_LINES = 100;
 const LIVE_WIDGET_KEY = "tool-tui-live";
-let toolTuiConfigPath = process.env.PI_TOOL_TUI_CONFIG_PATH || join(homedir(), ".pi", "agent", "tool-tui-config.json");
+let toolTuiConfigPath = process.env.PI_TOOL_TUI_CONFIG_PATH || join(getAgentDir(), "tool-tui-config.json");
 
 export function setToolLiveConfigPathForTest(path: string | undefined): void {
-	toolTuiConfigPath = path || join(homedir(), ".pi", "agent", "tool-tui-config.json");
+	toolTuiConfigPath = path || join(getAgentDir(), "tool-tui-config.json");
 }
 
 let liveConfigLoaded = false;

@@ -3,6 +3,7 @@ import { appendFile, readdir, stat as statAsync, unlink } from "node:fs/promises
 import { basename, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 // ============================================================
@@ -10,7 +11,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 // ============================================================
 const CWD = process.cwd();
 const SESSION_DIR_NAME = `--${CWD.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-const REQUESTS_DIR = resolve(homedir(), ".pi", "agent", "requests");
+const REQUESTS_DIR = resolve(getAgentDir(), "requests");
 
 // --- Debug / stall monitoring ---
 //

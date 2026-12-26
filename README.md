@@ -42,19 +42,83 @@ Only this package:
 pi update https://github.com/Loongphy/my-pi
 ```
 
+### Choose which extensions load
+
+`pi install` loads every entry in the package manifest by default. Every top-level plugin is its own entry, so you can narrow what loads from an installed package in `~/.pi/agent/settings.json` (or toggle entries interactively with `pi config`):
+
+Exclude specific plugins and keep the rest:
+
+```json
+{
+  "packages": [
+    {
+      "source": "https://github.com/Loongphy/my-pi",
+      "extensions": ["-429-retry.ts"]
+    }
+  ]
+}
+```
+
+Or list only the files you want (this applies to all of the package's extensions, not just the ones mentioned):
+
+```json
+{
+  "packages": [
+    {
+      "source": "https://github.com/Loongphy/my-pi",
+      "extensions": ["status/parts/header.ts", "bash-default-timeout.ts"]
+    }
+  ]
+}
+```
+
 ## status/index.ts
 
-A status bar suite: a header above the editor showing model, working directory and git branch, token stats, context usage, generation speed and TTFT; an animated terminal title during agent activity; and `/statusline` to choose which items appear.
+A status bar suite, loaded globally as a full package by default (`"./status/"` in the manifest resolves to `status/index.ts`):
+
+- **Header above the editor**: model and reasoning level, working directory and git branch/status, token stats, cache hit rate, context usage, live and final generation speed (TPS) and TTFT, and a "Working for / Worked for" timer.
+- **Footer slots**: replaces pi's built-in footer with a passive slot area that renders other plugins' `ctx.ui.setStatus()` text and stays invisible when nothing is published.
+- **Terminal title**: `π` with working directory and session name, a `⏎N` badge for queued messages, and a `◉` unread dot when activity finishes while the terminal is unfocused.
+- **`/statusline`**: interactive toggles for what the header shows, saved to `~/.pi/agent/statusline-config.json` (follows `--agent-dir` / `PI_CODING_AGENT_DIR`).
 
 | Module | What it does |
 |--------|--------------|
-| index | Entry point, orchestrates the footer slots and status modules |
-| header | Rich status header above the editor |
+| index | Default full-suite entry point |
+| runtime | Shared state and pluggable feature registrars behind `index.ts` and `parts/` |
+| header | Status header rendering, model display name, and `statusline-config.json` load/save |
 | git | Branch, ahead/behind, staged/modified/deleted/untracked counts |
 | tps | Monotonic (`performance.now()`) wire-level TPS + TTFT estimator (via `provider_stream_event`, with `message_update` fallback). Coalesces ≤1 ms bursts into distinct arrival ticks (`K ≥ 5`, `decode ≥ 60 ms`), deducts tick-1 weight (`N - max(1, N·w₁)`) to fix fencepost and head-buffering inflation, detects mid/tail flushes, honors server-reported timings (Ollama/llama.cpp/Groq/Cerebras), and computes per-phase `answerTps` for all reasoning turns. `~` marks a whole-turn rate, `≈` marks a calibrated token-count estimate; sub-8-token acknowledgements and short prefill-dominated replies show TTFT only |
 | timing-protocol | Public zero-dependency provider timing contract (`@loongphy/my-pi/timing`): live `pi.events` channels (`pi.timing:wait_start`, `pi.timing:wait_end`, `pi.timing:attempt_start`, outbound `pi.timing:turn_metrics`), persistent `pi.timing` schema v2 diagnostic (raw facts — providers never duplicate TPS heuristics), and `createTimingRecorder()` |
-| title | Braille spinner in the terminal title |
+| title | Terminal tab title formatting and animation |
 | statusline | `/statusline` config command |
+| parts/ | Standalone entry points for loading only selected pieces |
+
+### Loading only parts of `status`
+
+`header.ts`, `tps.ts`, `git.ts`, `title.ts`, `statusline.ts`, and `timing-protocol.ts` inside `status/` are helper/library modules and cannot be loaded directly as plugins. To run just one piece or a few pieces of `status`, use the entries under `status/parts/`:
+
+| Entry (relative to package root) | What it runs | What it leaves alone |
+|---|---|---|
+| `status/index.ts` (or `status/`) | Full suite (default) | Replaces built-in footer with footer slots and updates terminal title |
+| `status/parts/header.ts` | Status header above the editor (with live TPS and git tracking) plus `/statusline` | Keeps pi's built-in footer and terminal title |
+| `status/parts/tps.ts` | TPS/TTFT engine: listens to `pi.timing:*` events and emits `pi.timing:turn_metrics` on each assistant turn | Makes no UI changes; feeds the header automatically if the header part is also loaded |
+| `status/parts/title.ts` | Terminal title (`π`, `⏎N` queue badge, `◉` unread dot) | Header and footer |
+| `status/parts/statusline.ts` | `/statusline` command only | Saves `statusline-config.json`; applies to header and footer slots when those are loaded |
+
+Any mix of these entries (including loading them together with `index.ts`) shares one set of timers, git watcher, and TPS engine, so commands and `pi.timing:turn_metrics` never fire twice and `/reload` keeps working.
+
+Example — from an installed `my-pi` package, load just the status header (keeping pi's built-in footer) and terminal title, plus one other plugin:
+
+```json
+{
+  "packages": [
+    {
+      "source": "https://github.com/Loongphy/my-pi",
+      "extensions": ["status/parts/header.ts", "status/parts/title.ts", "bash-default-timeout.ts"]
+    }
+  ]
+}
+```
 
 ---
 

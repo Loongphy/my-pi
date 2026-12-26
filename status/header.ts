@@ -15,6 +15,7 @@
 import path from "node:path";
 import fs from "node:fs";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type {
     ExtensionAPI,
     ExtensionContext,
@@ -94,16 +95,13 @@ export const DEFAULT_STATUS_CONFIG: StatusLineConfig = {
     thinking: true,
 };
 
-const STATUS_CONFIG_PATH = path.join(
-    process.env.HOME || process.env.USERPROFILE || "~",
-    ".pi",
-    "agent",
-    "statusline-config.json",
-);
+export function statusConfigPath(): string {
+    return path.join(getAgentDir(), "statusline-config.json");
+}
 
 export function loadStatusConfig(): StatusLineConfig {
     try {
-        const raw = fs.readFileSync(STATUS_CONFIG_PATH, "utf-8");
+        const raw = fs.readFileSync(statusConfigPath(), "utf-8");
         return { ...DEFAULT_STATUS_CONFIG, ...JSON.parse(raw) };
     } catch {
         return { ...DEFAULT_STATUS_CONFIG };
@@ -112,9 +110,10 @@ export function loadStatusConfig(): StatusLineConfig {
 
 export function saveStatusConfig(config: StatusLineConfig): void {
     try {
-        fs.mkdirSync(path.dirname(STATUS_CONFIG_PATH), { recursive: true });
+        const file = statusConfigPath();
+        fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(
-            STATUS_CONFIG_PATH,
+            file,
             JSON.stringify(config, null, 2),
             "utf-8",
         );
