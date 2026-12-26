@@ -34,7 +34,17 @@ import {
   resolveGitDir,
   type GitStatus,
 } from "./git.ts";
-import { TokenSpeedEngine, type ProviderTiming } from "./tps.ts";
+import { TokenSpeedEngine } from "./tps.ts";
+import {
+  PI_TIMING_EVENTS,
+  extractProviderTiming,
+  extractRawServerTiming,
+  extractRawStreamPieces,
+  type TimingAttemptEvent,
+  type TimingWaitEndEvent,
+  type TimingWaitEvent,
+  type TimingWaitReason,
+} from "./timing-protocol.ts";
 import type { StatusLineConfig } from "./header.ts";
 import {
   buildIdleTitle,
@@ -54,6 +64,8 @@ interface AppState {
   // Agent lifecycle
   isWorking: boolean;
   isRetrying: boolean;
+  /** True between turn_start and the turn's assistant message_end (filters CacheWarmer). */
+  awaitingAssistant: boolean;
   workingMessageTimer: ReturnType<typeof setInterval> | null;
   agentStartMs: number | null;
 
@@ -111,6 +123,7 @@ function createInitialState(): AppState {
     activeCtx: null,
     isWorking: false,
     isRetrying: false,
+    awaitingAssistant: false,
     workingMessageTimer: null,
     agentStartMs: null,
     pendingCount: 0,
@@ -683,6 +696,57 @@ export default function (pi: ExtensionAPI) {
     state.activeTui?.requestRender();
   };
 
+  const stopTtftTimer = () => {
+    if (state.ttftTimer) {
+      clearInterval(state.ttftTimer);
+      state.ttftTimer = null;
+    }
+  };
+
+  const ensureTtftTimer = () => {
+    if (state.ttftTimer) return;
+    state.ttftTimer = setInterval(() => {
+      state.activeTui?.requestRender();
+    }, 250);
+  };
+
+  // ── Public provider timing EventBus protocol (`pi.timing:*`) ──
+  //
+  // Providers may emit live lifecycle events on `pi.events` with zero runtime
+  // dependency on this extension:
+  //   - `pi.timing:wait_start`    pause live TTFT during queue/429/lock waits
+  //   - `pi.timing:wait_end`      clear wait state
+  //   - `pi.timing:attempt_start` anchor live TTFT to the winning HTTP attempt
+  const VALID_WAIT_REASONS = new Set<TimingWaitReason>(["queue", "ratelimit", "retry", "auth", "lock"]);
+  const timingAt = (raw: unknown): number => {
+    const at = (raw as { at?: unknown } | undefined)?.at;
+    return typeof at === "number" && Number.isFinite(at) && at > 0 ? at : performance.now();
+  };
+
+  pi.events.on(PI_TIMING_EVENTS.WAIT_START, (raw) => {
+    if (!state.awaitingAssistant) return;
+    const ev = raw as Partial<TimingWaitEvent> | undefined;
+    const reason: TimingWaitReason = ev?.reason && VALID_WAIT_REASONS.has(ev.reason) ? ev.reason : "queue";
+    state.tokenSpeedEngine.pauseForWait(reason, timingAt(ev));
+    stopTtftTimer();
+    state.activeTui?.requestRender();
+  });
+
+  pi.events.on(PI_TIMING_EVENTS.WAIT_END, (raw) => {
+    if (!state.awaitingAssistant) return;
+    const ev = raw as Partial<TimingWaitEndEvent> | undefined;
+    state.tokenSpeedEngine.resumeFromWait(timingAt(ev));
+    state.activeTui?.requestRender();
+  });
+
+  pi.events.on(PI_TIMING_EVENTS.ATTEMPT_START, (raw) => {
+    if (!state.awaitingAssistant) return;
+    const ev = raw as Partial<TimingAttemptEvent> | undefined;
+    state.tokenSpeedEngine.beginAttempt(timingAt(ev));
+    ensureTtftTimer();
+    state.activeTui?.requestRender();
+  });
+
   // ── Retry lifecycle — keep timer running across retries ──
   // Retry detection lives in the agent_start / agent_end / agent_settled
   // handlers below (see the helpers above). pi's auto_retry_* events are not
@@ -697,6 +761,7 @@ export default function (pi: ExtensionAPI) {
     installFooterSlots(ctx, footerSlotFilter(configRef.current));
 
     state.isRetrying = false;
+    state.awaitingAssistant = false;
 
     state.lastAgentDuration = null;
     state.pendingCount = 0; // fresh session ⇒ queue is always empty
@@ -743,8 +808,9 @@ export default function (pi: ExtensionAPI) {
 
     state.uiCtx = null;
     state.terminalInputUnsub = null;
+    state.awaitingAssistant = false;
     stopGitWatcher();
-    if (state.ttftTimer) { clearInterval(state.ttftTimer); state.ttftTimer = null; }
+    stopTtftTimer();
     if (state.gitRefreshTimer) { clearTimeout(state.gitRefreshTimer); state.gitRefreshTimer = null; }
     if (state.renderDebounceTimer) { clearTimeout(state.renderDebounceTimer); state.renderDebounceTimer = null; }
     state.tokenSpeedEngine.stop();
@@ -756,7 +822,8 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_start", async (_event, ctx) => {
     const wasAlreadyWorking = state.isWorking;
     const isRetryRecovery = state.isRetrying;
-    state.isRetrying = false; // consume the retry flag
+    state.isRetrying = false;
+    state.awaitingAssistant = false; // consume the retry flag
     state.isWorking = true;
     state.lastAgentDuration = null;
     state.uiCtx = ctx;
@@ -783,14 +850,12 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_end", async (event, ctx) => {
     state.isWorking = false;
+    state.awaitingAssistant = false;
     // A provider request that failed before producing an assistant message
     // leaves the engine in its waiting phase; drop it instead of letting the
     // live TTFT counter run into the retry/backoff window.
     state.tokenSpeedEngine.cancelWaiting();
-    if (state.ttftTimer) {
-      clearInterval(state.ttftTimer);
-      state.ttftTimer = null;
-    }
+    stopTtftTimer();
     stopTitleAnimation(ctx, state);
     markUnreadIfUnfocused(state);
     ctx.ui.setTitle(buildIdleTitle(pi, state.pendingCount, showUnread(state)));
@@ -816,6 +881,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", async (_event, ctx) => {
     if (!state.isRetrying) return;
     state.isRetrying = false;
+    state.awaitingAssistant = false;
     finishWorking(ctx, state);
     immediateUpdate(ctx);
   });
@@ -823,6 +889,12 @@ export default function (pi: ExtensionAPI) {
   // ── Turn lifecycle ──
 
   pi.on("turn_start", async (_event, ctx) => {
+    state.awaitingAssistant = true;
+    // Enter waiting immediately so providers that skip `onPayload` (e.g. custom
+    // streams) still clear the previous turn's metrics and show a live TTFT.
+    // `before_provider_request` and `pi.timing:attempt_start` refine the anchor.
+    state.tokenSpeedEngine.beginRequest();
+    ensureTtftTimer();
     if (state.isWorking) {
       updateTitleFrame(pi, ctx, state, state.pendingCount, showUnread(state));
     }
@@ -891,75 +963,6 @@ export default function (pi: ExtensionAPI) {
 
   // ── Message lifecycle (token speed tracking + widget updates) ──
 
-  /**
-   * Provider-measured turn timing, published as a message diagnostic.
-   *
-   * Preferred contract (`pi.timing`):
-   *   details: {
-   *     schema: 1,
-   *     ttft_ms, decode_ms, turn_ms,
-   *     output_tokens, tps, tps_kind: "decode" | "turn",
-   *     complete
-   *   }
-   *
-   * Legacy `devin_timing` / `*_timing` diagnostics are still accepted. Devin's
-   * `tps` is a whole-turn rate, so it must render with the `~` marker instead
-   * of being mistaken for a decode-window rate.
-   */
-  const finiteTiming = (value: unknown): number | undefined =>
-    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
-
-  const timingKind = (value: unknown): "decode" | "turn" | undefined => {
-    if (value === "decode" || value === "turn") return value;
-    if (value === "whole-turn" || value === "whole_turn") return "turn";
-    return undefined;
-  };
-
-  const providerTimingOf = (message: { diagnostics?: unknown }): ProviderTiming | undefined => {
-    if (!Array.isArray(message.diagnostics)) return undefined;
-    let modern: ProviderTiming | undefined;
-    let legacy: ProviderTiming | undefined;
-
-    for (const d of message.diagnostics as Array<{ type?: unknown; details?: unknown }>) {
-      if (!d || typeof d.type !== "string") continue;
-      const type = d.type;
-      if (type !== "pi.timing" && type !== "devin_timing" && !type.endsWith("_timing")) continue;
-      const details = d.details;
-      if (!details || typeof details !== "object") continue;
-
-      const fields = details as Record<string, unknown>;
-      const ttftMs = finiteTiming(fields.ttft_ms);
-      const decodeMs = finiteTiming(fields.decode_ms);
-      const turnMs = finiteTiming(fields.turn_ms) ??
-        finiteTiming(fields.total_ms) ??
-        finiteTiming(fields.server_total_ms);
-      const outputTokens = finiteTiming(fields.output_tokens);
-      const tps = finiteTiming(fields.tps);
-
-      let kind = timingKind(fields.tps_kind);
-      if (kind === undefined) {
-        if (type === "devin_timing") kind = "turn";
-        else if (tps !== undefined && turnMs !== undefined && decodeMs === undefined) kind = "turn";
-        else if (tps !== undefined) kind = "decode";
-      }
-
-      const timing: ProviderTiming = {
-        ttftMs,
-        tps,
-        tpsKind: kind,
-        decodeMs,
-        turnMs,
-        outputTokens,
-        complete: typeof fields.complete === "boolean" ? fields.complete : undefined,
-      };
-
-      if (type === "pi.timing") modern ??= timing;
-      else legacy ??= timing;
-    }
-
-    return modern ?? legacy;
-  };
-
   /** Current text of a content block, used for start/end content that has no delta. */
   const contentText = (partial: unknown, contentIndex: number, kind: "text" | "thinking" | "toolcall"): string => {
     const block = (partial as { content?: unknown[] } | undefined)?.content?.[contentIndex] as
@@ -977,42 +980,59 @@ export default function (pi: ExtensionAPI) {
     const name = typeof call.name === "string" ? call.name : "";
     let args = "";
     try {
-      args = JSON.stringify(call.arguments ?? {});
+      const rawArgs = call.arguments;
+      // Omit empty `{}` placeholder at toolcall_start so subsequent JSON deltas
+      // do not double-count `{}`.
+      if (rawArgs && typeof rawArgs === "object" && Object.keys(rawArgs as Record<string, unknown>).length > 0) {
+        args = JSON.stringify(rawArgs);
+      }
     } catch {
       args = "";
     }
     return name + args;
   };
 
-  const stopTtftTimer = () => {
-    if (state.ttftTimer) {
-      clearInterval(state.ttftTimer);
-      state.ttftTimer = null;
-    }
-  };
-
-  const ensureTtftTimer = () => {
-    if (state.ttftTimer) return;
-    state.ttftTimer = setInterval(() => {
-      state.activeTui?.requestRender();
-    }, 250);
-  };
-
   pi.on("before_provider_request", async () => {
+    // Filter background requests (e.g. CacheWarmer) that run outside an active turn
+    // and never produce message_start/message_end events.
+    if (!state.awaitingAssistant || state.tokenSpeedEngine.hasFirstContent) return;
     state.tokenSpeedEngine.beginRequest();
     // message_start arrives after response headers for built-in providers; the
     // TTFT we want to display begins here, so tick from this point as well.
     ensureTtftTimer();
   });
 
+  pi.on("after_provider_response", async (event) => {
+    if (!state.awaitingAssistant) return;
+    state.tokenSpeedEngine.recordHttpResponse(event.status);
+  });
+
+  pi.on("provider_stream_event", async (event) => {
+    // Runs synchronously inside built-in API SSE loops BEFORE EventStream
+    // queuing and TUI Markdown rendering, giving jitter-free arrival ticks.
+    if (!state.awaitingAssistant) return;
+    const at = performance.now();
+    const serverTiming = extractRawServerTiming(event.data);
+    if (serverTiming) {
+      state.tokenSpeedEngine.recordServerTiming(serverTiming);
+    }
+    const pieces = extractRawStreamPieces(event.api, event.data);
+    for (const piece of pieces) {
+      state.tokenSpeedEngine.recordWireChunk(piece.kind, piece.text, at);
+    }
+    if (state.tokenSpeedEngine.hasFirstContent) stopTtftTimer();
+  });
+
   pi.on("message_start", async (event) => {
     if (event.message?.role === "assistant") {
+      state.awaitingAssistant = true;
       state.tokenSpeedEngine.start((event.message as { timestamp?: number }).timestamp);
 
-      // Start a live TTFT timer so the header counts up while the request is
-      // queued or waiting for response headers. message_start is normally too
-      // late for that wait, so beginRequest already entered the waiting phase.
-      ensureTtftTimer();
+      // Start a live TTFT timer so the header counts up while waiting for the
+      // first token. Paused automatically if a provider signalled a queue wait.
+      if (!state.tokenSpeedEngine.isPausedForWait && !state.tokenSpeedEngine.hasFirstContent) {
+        ensureTtftTimer();
+      }
     }
   });
 
@@ -1061,13 +1081,23 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("message_end", async (event, ctx) => {
     if (event.message.role !== "assistant") return;
+    state.awaitingAssistant = false;
     // Safety: ensure TTFT timer is stopped even if no content arrived.
     stopTtftTimer();
     state.tokenSpeedEngine.finish(
       event.message.usage,
-      providerTimingOf(event.message),
+      extractProviderTiming(event.message),
       (event.message as { durationMs?: number }).durationMs,
     );
+    try {
+      const msg = event.message as { provider?: string; model?: string };
+      pi.events.emit(
+        PI_TIMING_EVENTS.TURN_METRICS,
+        state.tokenSpeedEngine.toTurnMetrics({ provider: msg.provider, model: msg.model }),
+      );
+    } catch {
+      /* never break status rendering over event-bus listeners */
+    }
     immediateUpdate(ctx);
   });
 

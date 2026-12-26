@@ -1,7 +1,6 @@
 /**
  * theme-follow — live light/dark following on terminals that do not send color-scheme reports.
  *
- * ── Why this exists ─────────────────────────────────────────────────────────
  * pi's `system` theme is generated from the terminal's reported colors (OSC 10/11/4). It re-queries
  * those colors on startup, on `/reload`, and when the terminal sends a `CSI ?997;1n|2n` report
  * (DECSET 2031). There is deliberately no polling: pi#5874 ("No desire to bypass the terminal API
@@ -28,10 +27,18 @@
  *   stops rather than accumulating pending queries that could leak replies into the input stream.
  *
  * ── Configuration (environment variables) ──────────────────────────────────
- *   PI_THEME_FOLLOW=off                 disable entirely
+ *   PI_THEME_FOLLOW=auto               default: only in Windows Terminal (WT_SESSION / WT_PROFILE_ID)
+ *   PI_THEME_FOLLOW=on                 force-enable in other terminals without DECSET 2031
+ *   PI_THEME_FOLLOW=off                disable entirely
  *   PI_THEME_FOLLOW_POLL_MS=3000       interval between queries (0 = disable)
  *   PI_THEME_FOLLOW_DELAY_MS=2000      delay before the first query
  *   PI_THEME_FOLLOW_TIMEOUT_MS=150     per-query timeout (matches pi's own 100 ms)
+ *
+ * Terminals that implement DECSET 2031 report light/dark switches themselves and make pi re-query
+ * its colors; this extension is only a workaround for terminals that do not, so auto mode is
+ * limited to Windows Terminal. While the TUI is stopped (quit/suspend/external editor) stdin is
+ * paused and the terminal is back in cooked mode, so no query may be sent then: its reply would be
+ * echoed by the terminal and/or land in the parent shell's input queue as keyboard input.
  *
  * ── Caveats ────────────────────────────────────────────────────────────────
  * - Only active while the current theme is `system`. Explicit themes and `light/dark` pairs are
@@ -60,10 +67,27 @@ function intEnv(name: string, fallback: number, min: number): number {
 	return Number.isFinite(value) && value >= min ? value : fallback;
 }
 
-const DISABLED = process.env.PI_THEME_FOLLOW === "off" || process.env.PI_THEME_FOLLOW === "0";
 const POLL_MS = intEnv("PI_THEME_FOLLOW_POLL_MS", 3000, 0);
 const START_DELAY_MS = intEnv("PI_THEME_FOLLOW_DELAY_MS", 2000, 0);
 const QUERY_TIMEOUT_MS = intEnv("PI_THEME_FOLLOW_TIMEOUT_MS", 150, 50);
+
+/** Windows Terminal sets WT_SESSION / WT_PROFILE_ID (also inside WSL) and lacks DECSET 2031. */
+export function isWindowsTerminal(env: NodeJS.ProcessEnv = process.env): boolean {
+	if (env.WT_SESSION || env.WT_PROFILE_ID) return true;
+	const termProgram = (env.TERM_PROGRAM ?? "").trim().toLowerCase();
+	return termProgram === "windows_terminal" || termProgram === "windowsterminal" || termProgram === "windows terminal";
+}
+
+/**
+ * Polling is only useful where the terminal does not report color-scheme changes itself.
+ * Default (`auto`) enables it only for Windows Terminal; `on`/`off` force the choice.
+ */
+export function shouldFollowTerminalTheme(env: NodeJS.ProcessEnv = process.env): boolean {
+	const mode = (env.PI_THEME_FOLLOW ?? "auto").trim().toLowerCase();
+	if (mode === "off" || mode === "0" || mode === "false" || mode === "no") return false;
+	if (mode === "on" || mode === "1" || mode === "true" || mode === "yes" || mode === "force") return true;
+	return isWindowsTerminal(env);
+}
 
 // ── Color comparison ────────────────────────────────────────────────────────
 
@@ -178,7 +202,7 @@ function captureTui(ctx: ExtensionContext): TUI | undefined {
 // ── Poll loop ───────────────────────────────────────────────────────────────
 
 function startFollowing(ctx: ExtensionContext): (() => void) | undefined {
-	if (POLL_MS <= 0 || DISABLED) return undefined;
+	if (POLL_MS <= 0 || !shouldFollowTerminalTheme()) return undefined;
 	if (ctx.mode !== "tui" || !ctx.hasUI) return undefined;
 
 	const theme = ctx.ui.theme as unknown as ThemeLike;
@@ -186,6 +210,7 @@ function startFollowing(ctx: ExtensionContext): (() => void) | undefined {
 
 	const tui = captureTui(ctx);
 	if (!tui) return undefined;
+	const tuiStopped = (): boolean => (tui as unknown as { stopped?: boolean }).stopped === true;
 
 	const setTheme = (name: string): void => {
 		ctx.ui.setTheme(name);
@@ -224,7 +249,7 @@ function startFollowing(ctx: ExtensionContext): (() => void) | undefined {
 	};
 
 	const apply = (reported: TerminalColors): void => {
-		if (disposed) return;
+		if (disposed || tuiStopped()) return;
 		try {
 			applyUnsafe(reported);
 		} catch {
@@ -234,6 +259,10 @@ function startFollowing(ctx: ExtensionContext): (() => void) | undefined {
 
 	const tick = (): void => {
 		if (disposed || inFlight) return;
+		// After TUI.stop() (quit/suspend/external editor) pi has restored cooked mode and paused
+		// stdin. A query written now has no reader in pi: its OSC reply is echoed by the terminal
+		// and queued for the parent shell, which then reads it as a command.
+		if (tuiStopped()) return;
 		inFlight = true;
 		let released = false;
 		const release = (): void => {
@@ -269,16 +298,16 @@ function startFollowing(ctx: ExtensionContext): (() => void) | undefined {
 }
 
 export default function (pi: ExtensionAPI): void {
-	let stop: (() => void) | undefined;
+	let stopTheme: (() => void) | undefined;
 
 	pi.on("session_start", (_event, ctx) => {
 		// `/reload` fires session_start again on the same module instance.
-		stop?.();
-		stop = startFollowing(ctx);
+		stopTheme?.();
+		stopTheme = startFollowing(ctx);
 	});
 
 	pi.on("session_shutdown", () => {
-		stop?.();
-		stop = undefined;
+		stopTheme?.();
+		stopTheme = undefined;
 	});
 }

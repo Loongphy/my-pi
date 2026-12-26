@@ -1,10 +1,11 @@
 /**
  * thinking-level
  *
- * One extension for everything about thinking (reasoning) levels. Two parts:
+ * One extension for thinking (reasoning) levels and PTY-local model continuity.
+ * Three parts:
  *
- * 1. MEMORY — remembers the level you last chose per model and restores it when
- *    you switch back to that model (`/model`, the model selector, model
+ * 1. THINKING MEMORY — remembers the level you last chose per model and restores
+ *    it when you switch back to that model (`/model`, the model selector, model
  *    cycling) and when a fresh session starts (`/new`, process startup).
  *    pi keeps a single session-wide level and only clamps it to the
  *    new model's capabilities, so switching from a model that tops out at
@@ -23,7 +24,19 @@
  *        for models without a memory. Priority: remembered → scoped → maximum.
  *      - Manually setting a level on a model always updates its memory.
  *
- * 2. /model DISPLAY — shows which levels a model supports on the name line of
+ * 2. MODEL FOLLOW — remembers the model selected in this PTY process and applies
+ *    it to the next new conversation (`/new`). Without this, a fresh session
+ *    resolves its model from pi's configured default, so switching to another
+ *    model and then starting a new conversation silently drops the selection.
+ *    The remembered model lives only in process memory (`globalThis`), never in
+ *    settings or a file: a restarted PTY still starts from its configured
+ *    default. Explicit model selections (`model_select` with source `set` or
+ *    `cycle`) update it; resuming/forking a session adopts that session's model
+ *    for future new conversations; `/reload` keeps it. Only `session_start`
+ *    with reason `new` applies it, falling back to the new session's model if
+ *    the remembered model is unavailable or has no configured auth.
+ *
+ * 3. /model DISPLAY — shows which levels a model supports on the name line of
  *    pi's built-in model picker, so you can see what a model can do with
  *    thinking *before* selecting it:
  *
@@ -68,11 +81,13 @@
  *    a `globalThis` registry, so `/reload` (which re-evaluates this module)
  *    neither stacks wrappers nor leaves a stale toggle behind.
  *
- * No commands and no switches — the point of installing this is to see the
- * levels, so the display is always on. The only thing it writes is
- * ~/.pi/agent/thinking-level-memory.json (`${provider}/${modelId}` → level). If
- * pi's selector internals ever change so the display cannot be attached, the
- * extension says so once at session start instead of failing silently.
+ * No commands and no switches — the point of installing this is to keep the
+ * level/model you chose and show the levels, so both are always on. The only
+ * thing it writes is ~/.pi/agent/thinking-level-memory.json
+ * (`${provider}/${modelId}` → level); the remembered model is process memory
+ * only. If pi's selector internals ever change so the display cannot be
+ * attached, the extension says so once at session start instead of failing
+ * silently.
  *
  * Install: add "./thinking-level.ts" to the `pi.extensions` list in
  * ~/.pi/agent/extensions/package.json, then /reload.
@@ -199,6 +214,81 @@ function remember(key: string, level: ThinkingLevel): void {
 	if (cache[key] === level) return;
 	cache[key] = level;
 	saveCache();
+}
+
+// ===========================================================================
+// Part 2 — PTY-local remembered model
+// ===========================================================================
+
+interface ProcessModelSelection {
+	provider: string;
+	id: string;
+}
+
+/**
+ * Shared across extension re-evaluation (`/reload`) and session replacement
+ * (`/new`) within the same Pi process. Never written to disk, so a fresh PTY
+ * starts from its configured default model again.
+ */
+const PROCESS_MODEL_KEY = Symbol.for("pi.extensions.thinking-level.process-model");
+
+function getProcessModelMemory(): ProcessModelSelection | undefined {
+	const holder = globalThis as Record<symbol, ProcessModelSelection | undefined>;
+	const value = holder[PROCESS_MODEL_KEY];
+	if (!value || typeof value.provider !== "string" || typeof value.id !== "string") return undefined;
+	return value;
+}
+
+function rememberProcessModel(model: Model<any> | undefined): void {
+	if (!model?.provider || !model.id) return;
+	const holder = globalThis as Record<symbol, ProcessModelSelection | undefined>;
+	const current = holder[PROCESS_MODEL_KEY];
+	if (current?.provider === model.provider && current.id === model.id) return;
+	holder[PROCESS_MODEL_KEY] = { provider: model.provider, id: model.id };
+}
+
+function sameModel(model: Model<any> | undefined, selection: ProcessModelSelection | undefined): boolean {
+	return !!model && !!selection && model.provider === selection.provider && model.id === selection.id;
+}
+
+/** Keep the PTY's current model selection and carry it into new sessions. */
+function registerModelFollow(pi: ExtensionAPI): void {
+	pi.on("model_select", (event) => {
+		// Restoring a session is not a user selection; the new model is adopted
+		// by the session_start handler for resume/fork instead.
+		if (event.source === "restore") return;
+		rememberProcessModel(event.model);
+	});
+
+	pi.on("session_start", async (event, ctx) => {
+		if (event.reason === "startup" || event.reason === "resume" || event.reason === "fork") {
+			// The active model of this PTY is now this session's model.
+			rememberProcessModel(ctx.model);
+			return;
+		}
+
+		if (event.reason === "new") {
+			const remembered = getProcessModelMemory();
+			if (remembered && !sameModel(ctx.model, remembered)) {
+				const target = ctx.modelRegistry.find(remembered.provider, remembered.id);
+				if (target) {
+					try {
+						if (await pi.setModel(target)) return;
+					} catch {
+						// Fall back to the model the new session was created with.
+					}
+				}
+			}
+			if (!sameModel(ctx.model, remembered)) {
+				rememberProcessModel(ctx.model);
+			}
+			return;
+		}
+
+		// Reloads and unknown reasons keep the existing PTY memory; initialize
+		// it on first sight if this extension loaded late.
+		if (!getProcessModelMemory()) rememberProcessModel(ctx.model);
+	});
 }
 
 /** Register the `thinking_level_select` / `model_select` / `session_start` handlers. */
@@ -629,10 +719,15 @@ function attach(): string | undefined {
 }
 
 export default function thinkingLevelExtension(pi: ExtensionAPI): void {
-	// ---------------------------------------------------------- part 1: memory
+	// Register model follow first so its session_start handler applies the
+	// remembered model before the thinking-level session_start resolves a level.
+	// -------------------------------------------------- part 2: model follow
+	registerModelFollow(pi);
+
+	// ------------------------------------------------------ part 1: thinking
 	registerMemory(pi);
 
-	// --------------------------------------------------------- part 2: display
+	// --------------------------------------------------------- part 3: display
 	const state = getState();
 	state.currentLevel = () => {
 		try {

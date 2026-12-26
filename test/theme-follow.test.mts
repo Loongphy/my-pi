@@ -1,8 +1,21 @@
-// Regression tests for theme-follow.ts: a fresh OSC 10/11/4 answer must rebuild
-// pi's `system` theme, including editor.ts's composer / user-message surfaces.
+// Regression tests for theme-follow.ts.
+// A fresh OSC 10/11/4 answer must rebuild pi's `system` theme, including
+// editor.ts's composer / user-message surfaces.
 // run: node --experimental-strip-types test/theme-follow.test.mts
-import { syncThemeFromTerminalColors } from "../theme-follow.ts";
+import {
+	shouldFollowTerminalTheme,
+	syncThemeFromTerminalColors,
+} from "../theme-follow.ts";
 import { codexSurfaceAnsi, syncCodexUserMessageBg } from "../editor.ts";
+
+// ── Terminal gating: only poll where DECSET 2031 reports are unavailable ─────
+check("Rex/unknown terminal uses pi's native theme sync", shouldFollowTerminalTheme({ TERM_PROGRAM: "rex" }) === false);
+check("empty env is not Windows Terminal", shouldFollowTerminalTheme({}) === false);
+check("WT_SESSION enables polling", shouldFollowTerminalTheme({ WT_SESSION: "abc" }) === true);
+check("WT_PROFILE_ID enables polling", shouldFollowTerminalTheme({ WT_PROFILE_ID: "{guid}" }) === true);
+check("TERM_PROGRAM=Windows_Terminal enables polling", shouldFollowTerminalTheme({ TERM_PROGRAM: "Windows_Terminal" }) === true);
+check("PI_THEME_FOLLOW=on forces polling in other terminals", shouldFollowTerminalTheme({ TERM_PROGRAM: "rex", PI_THEME_FOLLOW: "on" }) === true);
+check("PI_THEME_FOLLOW=off disables polling in Windows Terminal", shouldFollowTerminalTheme({ WT_SESSION: "abc", PI_THEME_FOLLOW: "off" }) === false);
 
 const themeModuleUrl = new URL(
 	"../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js",

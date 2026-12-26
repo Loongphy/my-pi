@@ -7,6 +7,10 @@
 		"type": "git",
 		"url": "https://github.com/Loongphy/my-pi.git"
 	},
+	"exports": {
+		"./timing": "./status/timing-protocol.ts",
+		"./tps": "./status/tps.ts"
+	},
 	"files": [
 		"auto-update.ts",
 		"editor.ts",
@@ -18,7 +22,9 @@
 		"status/",
 		"thinking-level.ts",
 		"session-workbench.ts",
-		"theme-follow.ts"
+		"theme-follow.ts",
+		"pure-mode.ts",
+		"handoff.ts"
 	],
 	"pi": {
 		"extensions": [
@@ -32,7 +38,9 @@
 			"./status/",
 			"./thinking-level.ts",
 			"./session-workbench.ts",
-			"./theme-follow.ts"
+			"./theme-follow.ts",
+			"./pure-mode.ts",
+			"./handoff.ts"
 		]
 	},
 	"peerDependencies": {
@@ -41,9 +49,9 @@
 		"@earendil-works/pi-tui": "*"
 	},
 	"devDependencies": {
-		"@earendil-works/pi-ai": "^1.10.0",
-		"@earendil-works/pi-coding-agent": "^1.10.0",
-		"@earendil-works/pi-tui": "^1.10.0",
+		"@earendil-works/pi-ai": "^1.12.0",
+		"@earendil-works/pi-coding-agent": "^1.12.0",
+		"@earendil-works/pi-tui": "^1.12.0",
 		"@types/node": "^24.0.0",
 		"typescript": "^5.9.0"
 	},

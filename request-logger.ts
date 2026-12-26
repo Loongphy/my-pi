@@ -1,5 +1,5 @@
 import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
-import { appendFile } from "node:fs/promises";
+import { appendFile, readdir, stat as statAsync, unlink } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
@@ -50,6 +50,7 @@ const STALL_WARN_S = Math.max(5, Number(process.env.REQUEST_LOG_STALL_S ?? 30) |
 //   PI_REQUEST_LOG_MAX_PARSE_MB    bodies above this are not JSON-parsed (2 MB)
 //   PI_REQUEST_LOG_MAX_ENTRY_CHARS hard cap for one log entry (256 KB)
 //   PI_REQUEST_LOG_MAX_MB          rotate the session log at this size (32 MB)
+//   PI_REQUEST_LOG_TOTAL_MB        cap for all request logs together (1024 MB)
 const bodyLimit = Number(process.env.PI_REQUEST_LOG_MAX_BODY_CHARS);
 const MAX_LOG_BODY_CHARS = Number.isFinite(bodyLimit) && bodyLimit > 0 ? Math.floor(bodyLimit) : 32 * 1024;
 const parseLimitMb = Number(process.env.PI_REQUEST_LOG_MAX_PARSE_MB);
@@ -60,6 +61,13 @@ const MAX_LOG_ENTRY_CHARS = Number.isFinite(entryLimit) && entryLimit > 0 ? Math
 const maxLogMb = Number(process.env.PI_REQUEST_LOG_MAX_MB);
 const MAX_LOG_FILE_BYTES =
   (Number.isFinite(maxLogMb) && maxLogMb > 0 ? maxLogMb : 32) * 1024 * 1024;
+const totalLimitMb = Number(process.env.PI_REQUEST_LOG_TOTAL_MB);
+const MAX_TOTAL_LOG_BYTES =
+  (Number.isFinite(totalLimitMb) && totalLimitMb > 0 ? totalLimitMb : 1024) * 1024 * 1024;
+// Oldest logs are pruned to keep REQUESTS_DIR under MAX_TOTAL_LOG_BYTES. Active sessions and
+// files written in the last few minutes are left alone so a concurrent pi instance keeps its log.
+const PRUNE_MIN_INTERVAL_MS = 60_000;
+const PRUNE_MIN_FILE_AGE_MS = 5 * 60_000;
 
 // Per-session log file (set on session_start)
 let currentLogFile = "";
@@ -241,10 +249,86 @@ const SENSITIVE_HEADER_NAMES = new Set([
 /** Any other string longer than this is replaced by its length. */
 const MAX_LOGGED_STRING_CHARS = 2048;
 
+/** Inline images/screenshots are sent as data: URLs or base64 blobs — never log their bytes. */
+function isDataUrl(value: string): boolean {
+  return /^data:[^,]*,/i.test(value);
+}
+
+/** Approximate decoded byte size and mime type of a data: URL (no decode/copy). */
+function describeDataUrl(value: string): { mimeType?: string; bytes?: number } {
+  const match = /^data:([^;,]*)(;base64)?,/i.exec(value);
+  if (!match) return {};
+  const payload = value.slice(match[0].length);
+  return {
+    mimeType: match[1] || undefined,
+    bytes: match[2] ? Math.floor((payload.replace(/=+$/, "").length * 3) / 4) : payload.length,
+  };
+}
+
+/**
+ * Summarize an image-bearing content item from any provider dialect
+ * (pi transcript `{type:"image", mimeType, data}`, OpenAI `{type:"image_url", image_url:{url}}`,
+ * Anthropic `{type:"image", source:{type:"base64", media_type, data}}`, Responses
+ * `{type:"input_image", image_url}`). Keep only type/mime/size (and a non-data URL if any).
+ */
+function redactImageContentItem(item: any): any | undefined {
+  if (!item || typeof item !== "object") return undefined;
+  const type = typeof item.type === "string" ? item.type : "";
+  const source = item.source && typeof item.source === "object" ? (item.source as any) : undefined;
+  const imageUrl = item.image_url;
+  const url =
+    typeof imageUrl === "string"
+      ? imageUrl
+      : typeof imageUrl?.url === "string"
+        ? imageUrl.url
+        : typeof item.url === "string"
+          ? item.url
+          : undefined;
+  const looksLikeImage =
+    /image/i.test(type) ||
+    item.image_url !== undefined ||
+    item.input_image !== undefined ||
+    item.mimeType !== undefined ||
+    (source !== undefined && (source.type === "base64" || typeof source.media_type === "string" || typeof source.data === "string"));
+  if (!looksLikeImage) return undefined;
+
+  let mimeType: string | undefined =
+    typeof item.mimeType === "string"
+      ? item.mimeType
+      : typeof item.mime_type === "string"
+        ? item.mime_type
+        : typeof source?.media_type === "string"
+          ? source.media_type
+          : undefined;
+  let bytes: number | undefined;
+  if (url && isDataUrl(url)) {
+    const described = describeDataUrl(url);
+    mimeType ??= described.mimeType;
+    bytes = described.bytes;
+  } else if (typeof source?.data === "string") {
+    bytes = Math.floor((source.data.replace(/=+$/, "").length * 3) / 4);
+  } else if (typeof item.data === "string") {
+    bytes = Math.floor((item.data.replace(/=+$/, "").length * 3) / 4);
+  }
+  const out: any = { type: type || "image", mimeType, bytes, data: "[REDACTED image]" };
+  if (url && !isDataUrl(url) && url.length <= MAX_LOGGED_STRING_CHARS) out.url = url;
+  return out;
+}
+
+/** Redact one content-array entry while preserving image metadata (never image bytes). */
+function redactGenericContentItem(item: any): any {
+  if (typeof item === "string") return redactLeafString("", item);
+  if (!item || typeof item !== "object") return item;
+  if (typeof item.text === "string") return { type: item.type, len: item.text.length, text: "[REDACTED]" };
+  const image = redactImageContentItem(item);
+  if (image) return image;
+  return redactGeneric(item, 0);
+}
+
 /** Redact one string value of a generic JSON body (never returns the value). */
 function redactLeafString(key: string, value: string): string {
   const lk = key.toLowerCase();
-  if (OPAQUE_STRING_KEYS.has(lk) || value.length > MAX_LOGGED_STRING_CHARS) {
+  if (OPAQUE_STRING_KEYS.has(lk) || value.length > MAX_LOGGED_STRING_CHARS || isDataUrl(value)) {
     return `[REDACTED ${lk || "value"} len=${value.length}]`;
   }
   return value;
@@ -286,7 +370,7 @@ function redactMessage(m: any): any {
       const redacted = c.map((item: any) => {
         if (item?.type === "text" && typeof item.text === "string") { total += item.text.length; return { type: "text", len: item.text.length, text: "[REDACTED]" }; }
         if (item?.type === "image") return { type: "image", mimeType: item.mimeType, bytes: item.data?.length ?? 0, data: "[REDACTED]" };
-        return item;
+        return redactImageContentItem(item) ?? redactGenericContentItem(item);
       });
       return { role, content: redacted, timestamp: m.timestamp, _meta: { contentChars: total } };
     }
@@ -322,13 +406,14 @@ function redactGenericMessage(m: any): any {
   if (!m || typeof m !== "object") return m;
   const out: any = { ...m };
   if (typeof m.content === "string") out.content = `[REDACTED len=${m.content.length}]`;
-  else if (Array.isArray(m.content)) out.content = m.content.map((c: any) => typeof c?.text === "string" ? { type: c.type, len: c.text.length, text: "[REDACTED]" } : c);
+  else if (Array.isArray(m.content)) out.content = m.content.map(redactGenericContentItem);
   if (Array.isArray(m.tool_calls)) out.tool_calls = `[REDACTED count=${m.tool_calls.length}]`;
   return out;
 }
 
 function redactGeneric(obj: any, depth = 0): any {
   if (depth > 4) return "[REDACTED depth]";
+  if (typeof obj === "string") return redactLeafString("", obj);
   if (obj === null || typeof obj !== "object") return obj;
   if (Array.isArray(obj)) {
     // Header pairs arrive as [name, value]; redact sensitive ones in place.
@@ -567,8 +652,82 @@ function rotateLogIfNeeded(file: string): void {
     const rotated = `${file}.1`;
     rmSync(rotated, { force: true });
     renameSync(file, rotated);
+    void pruneRequestLogs();
   } catch {
     /* best effort: a failed rotation only leaves the log large */
+  }
+}
+
+interface LogFileInfo {
+  path: string;
+  size: number;
+  mtimeMs: number;
+}
+
+let pruneInFlight: Promise<void> | undefined;
+let lastPruneAt = 0;
+
+async function collectLogFiles(dir: string, depth: number, out: LogFileInfo[]): Promise<void> {
+  if (depth > 2) return;
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await collectLogFiles(full, depth + 1, out);
+    } else if (entry.isFile() && /\.log(?:\.1)?$/.test(entry.name)) {
+      try {
+        const st = await statAsync(full);
+        out.push({ path: full, size: st.size, mtimeMs: st.mtimeMs });
+      } catch {
+        /* removed by another process while scanning */
+      }
+    }
+  }
+}
+
+/**
+ * Keep the whole requests directory under PI_REQUEST_LOG_TOTAL_MB (default 1024 MB).
+ * Runs in the background so session_start never blocks the TUI; the oldest logs go first, and
+ * logs of active sessions (current file or modified in the last five minutes) are kept.
+ * Exported for tests and one-off cleanup.
+ */
+export async function pruneRequestLogs(options: { force?: boolean } = {}): Promise<void> {
+  if (pruneInFlight) return pruneInFlight;
+  if (!options.force && Date.now() - lastPruneAt < PRUNE_MIN_INTERVAL_MS) return;
+  const run = (async () => {
+    const files: LogFileInfo[] = [];
+    await collectLogFiles(REQUESTS_DIR, 0, files);
+    let total = files.reduce((sum, file) => sum + file.size, 0);
+    if (total <= MAX_TOTAL_LOG_BYTES) return;
+    files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const protectedFiles = new Set<string>();
+    if (currentLogFile) {
+      protectedFiles.add(currentLogFile);
+      protectedFiles.add(`${currentLogFile}.1`);
+    }
+    const cutoff = Date.now() - PRUNE_MIN_FILE_AGE_MS;
+    for (const file of files) {
+      if (total <= MAX_TOTAL_LOG_BYTES) break;
+      if (protectedFiles.has(file.path) || file.mtimeMs > cutoff) continue;
+      try {
+        await unlink(file.path);
+        total -= file.size;
+      } catch {
+        /* already removed or inaccessible: try the next oldest */
+      }
+    }
+  })();
+  pruneInFlight = run;
+  try {
+    await run;
+  } finally {
+    if (pruneInFlight === run) pruneInFlight = undefined;
+    lastPruneAt = Date.now();
   }
 }
 
@@ -1110,9 +1269,18 @@ if (typeof _underlyingFetch === "function") {
       ): Promise<Response> {
         const ts = new Date().toISOString();
         const url = (typeof input === "string" ? input : input instanceof URL ? input.href : input.url) as string;
-        const method = init?.method || "GET";
+        const method = (init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
 
-        const payload = pendingPayloads.shift() ?? null;
+        // Provider inference is a POST/PUT/PATCH, but other fetches can run between
+        // `before_provider_request` and the real request. In particular the opencode
+        // provider probes its Bun sidecar with GET /healthz before every request when
+        // the 30s availability cache expires. The queue is only a marker, not tied to
+        // a URL, so an unconditional shift() lets that probe consume the provider
+        // payload and hides the following real request from the log. Only a body-
+        // carrying method may claim a queued provider payload.
+        const isHealthProbe = /\/healthz?(?:[?#]|$)/i.test(url);
+        const canCarryProviderBody = method === "POST" || method === "PUT" || method === "PATCH";
+        const payload = canCarryProviderBody && !isHealthProbe ? (pendingPayloads.shift() ?? null) : null;
         const isProviderReq = payload !== null;
 
         let bodySize = 0;
@@ -1492,6 +1660,7 @@ export default function (pi: ExtensionAPI): void {
     );
 
     appendLog(`[${new Date().toISOString()}] SESSION START (session_id=${ctx.sessionManager.getSessionId()}, cwd=${CWD})`);
+    void pruneRequestLogs();
     if (DEBUG) {
       appendLog(`[${new Date().toISOString()}] [DBG] request-logger debug mode ON (REQUEST_LOG_DEBUG=1)`);
       appendLog(`[${new Date().toISOString()}] [DBG] stall warning threshold: ${STALL_WARN_S}s (REQUEST_LOG_STALL_S)`);

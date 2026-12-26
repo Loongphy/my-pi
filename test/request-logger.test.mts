@@ -6,7 +6,7 @@
 // interceptor as `orig`; storing `w` as the underlying fetch put it below its own
 // `orig`, so every request recursed (RangeError after ~1200 frames).
 
-import { existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 let failed = 0;
@@ -119,6 +119,33 @@ check("direct call reaches the stub", direct.includes("hi") && stubCalls === 1, 
 const directBlocks = await usageBlocks();
 check("usage was captured for the direct call", directBlocks === 1, `${directBlocks} block(s)`);
 
+// --- a local health probe must not eat the queued provider payload ------------
+// opencode's Bun-sidecar availability check does `GET /healthz` between
+// before_provider_request and the real POST. The FIFO used to shift() on every
+// fetch, so that probe consumed the marker and the real request vanished from
+// the log (no REQUEST / USAGE block).
+{
+	const beforeHealth = await usageBlocks();
+	handlers.get("before_provider_request")!({ payload: { model: "test-model" } }, fakeCtx);
+	await globalThis.fetch("http://127.0.0.1:18180/healthz");
+	await mod.flushRequestLog();
+	const afterHealth = await usageBlocks();
+	check(
+		"health probe does not consume provider payload",
+		afterHealth === beforeHealth,
+		`${afterHealth} block(s), expected ${beforeHealth}`,
+	);
+
+	await providerRequest("https://api.example.com/v1/chat-after-health");
+	await mod.flushRequestLog();
+	const afterReal = await usageBlocks();
+	check(
+		"provider POST after health probe is still logged",
+		afterReal === beforeHealth + 1,
+		`${afterReal} block(s), expected ${beforeHealth + 1}`,
+	);
+}
+
 // --- idiomatic wrap pattern must not recurse ---------------------------------
 const origFetch = globalThis.fetch;
 let wrapperCalls = 0;
@@ -147,7 +174,7 @@ check("wrapped call still returns the body", wrappedBody.includes("hi"));
 const wrappedBlocks = await usageBlocks();
 check(
 	"interceptor still runs below the wrapper",
-	wrappedBlocks === 2,
+	wrappedBlocks === directBlocks + 2,
 	`${wrappedBlocks} block(s)`,
 );
 
@@ -177,6 +204,30 @@ let delta = logBytes() - before;
 check("opaque bodyBase64 is not logged", !logText().includes(smallOpaque.slice(0, 64)));
 check("nested security token is redacted", !logText().includes(secretToken));
 check("redacted entry stays small", delta < 32 * 1024, `${delta} bytes`);
+
+// (a2) OpenAI-style image_url data URLs: metadata only, never base64 bytes.
+const fakePngB64 = "iVBORw0KGgo" + "A".repeat(60_000);
+const openAiImageBody = JSON.stringify({
+  model: "test-model",
+  messages: [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "what is this screenshot?" },
+        { type: "image_url", image_url: { url: `data:image/png;base64,${fakePngB64}` } },
+      ],
+    },
+  ],
+});
+before = logBytes();
+handlers.get("before_provider_request")!({ payload: { model: "test-model" } }, fakeCtx);
+await globalThis.fetch("https://api.example.com/v1/chat-image", { method: "POST", body: openAiImageBody });
+await mod.flushRequestLog();
+delta = logBytes() - before;
+check("image_url base64 is fully redacted", !logText().includes(fakePngB64.slice(0, 64)));
+check("image_url data URL is not logged", !logText().includes("data:image/png;base64,"));
+check("image metadata is preserved", logText().includes('"mimeType": "image/png"') && logText().includes('"bytes"'));
+check("image entry stays small", delta < 8 * 1024, `${delta} bytes`);
 
 // (b) over the parse limit: not JSON-parsed at all (no multi-MB stall).
 const hugeBody = JSON.stringify({
@@ -223,6 +274,29 @@ check("terminal 4xx is notified", notices.length === 2, notices[1]);
 
 respond(400);
 check("duplicate terminal error is suppressed", notices.length === 2);
+
+// --- aggregate retention cap: oldest logs are pruned, active logs kept --------
+// Sparse files keep this cheap: stat().size is what the cap counts.
+const pruneDir = join(tempHome, ".pi", "agent", "requests", "prune-test");
+mkdirSync(pruneDir, { recursive: true });
+const sparseLog = (name: string, size: number, ageMs: number): string => {
+	const file = join(pruneDir, name);
+	writeFileSync(file, "");
+	truncateSync(file, size);
+	const when = new Date(Date.now() - ageMs);
+	utimesSync(file, when, when);
+	return file;
+};
+const oldA = sparseLog("requests-old-a.log", 600 * 1024 * 1024, 3 * 3600_000);
+const oldB = sparseLog("requests-old-b.log", 600 * 1024 * 1024, 2 * 3600_000);
+const recentC = sparseLog("requests-recent-c.log", 100 * 1024 * 1024, 0);
+const activeLog = logFiles()[0];
+await mod.pruneRequestLogs({ force: true });
+check("oldest log over the cap is pruned", !existsSync(oldA));
+check("newer old log stays within the cap", existsSync(oldB));
+check("recently written log is kept", existsSync(recentC));
+check("current session log is kept", !activeLog || existsSync(activeLog));
+rmSync(join(tempHome, ".pi", "agent", "requests", "prune-test"), { recursive: true, force: true });
 
 globalThis.fetch = realFetch;
 console.log(failed === 0 ? "\nall checks passed" : `\n${failed} check(s) failed`);

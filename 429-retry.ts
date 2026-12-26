@@ -106,6 +106,20 @@ const RATE_LIMIT_RULES: RateLimitRule[] = [
       return /额度已用尽|加量包|quota exhausted|insufficient_quota|usage limit/i.test(body);
     },
   },
+  // workbuddy-ai (international build at www.codebuddy.ai / www.workbuddy.ai):
+  // shares the same 6000/6004 frequency-limit, 6020/6021/6022 capacity-queue,
+  // and 14018 quota-exhaustion codes. Hand all of them back to workbuddy-ai.
+  {
+    name: "workbuddy-ai",
+    match: (url) => url.includes("codebuddy.ai") || url.includes("workbuddy.ai"),
+    isTerminal: (body) => {
+      const code = extractErrorCode(body);
+      if (code === 6000 || code === 6004) return true;
+      if (code === 6020 || code === 6021 || code === 6022) return true;
+      if (code === 14018) return true;
+      return /额度已用尽|加量包|quota exhausted|insufficient_quota|usage limit|frequency limit/i.test(body);
+    },
+  },
   // devin (server.codeium.com): the provider owns both the rolling
   // 5-requests/60 s `request rate limit` and the free-model 429. Hand every
   // Devin 429 back so the provider's client-side limiter can wait for a slot

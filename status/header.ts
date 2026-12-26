@@ -36,6 +36,28 @@ const THINKING_LEVEL_COLORS: Record<string, ThemeColor> = {
     max: "thinkingMax" as ThemeColor, // 安装包 theme.d.ts 漏了 thinkingMax（0.84.3 运行时支持）
 };
 
+// ── Model display name ──
+
+/**
+ * Readable model text for the status header.
+ *
+ * Providers may expose three fields:
+ *   - `id`    the wire id sent to the API (e.g. `sn-sensenova-6-9-flash`)
+ *   - `name`  the human model name (e.g. `SenseNova-6.9-Flash`)
+ *   - `label` an optional short note (e.g. `internal`, `preset`)
+ *
+ * Prefer the provider's human-readable `name`; if it is absent or merely
+ * restates the id, use `label`; only then fall back to `id`.
+ */
+export function modelDisplayName(model: { id?: string; name?: string; label?: string } | null | undefined): string {
+    const id = (model?.id ?? "").trim();
+    const name = (model?.name ?? "").trim();
+    if (name && name !== id) return name;
+    const label = (model?.label ?? "").trim();
+    if (label && label !== id) return label;
+    return id;
+}
+
 // ── Token formatting (mirrors pi's built-in footer) ──
 
 export function formatTokens(count: number): string {
@@ -321,7 +343,7 @@ export function buildStatusHeader(
 
         // 1. Model + Thinking:  gpt-5.5 low (no separator)
         if (config.model && ctx.model) {
-            let modelPart = theme.fg("accent", `\uEE9C ${ctx.model.id}`);
+            let modelPart = theme.fg("accent", `\uEE9C ${modelDisplayName(ctx.model)}`);
             if (config.thinking && ctx.model.reasoning) {
                 const level = pi.getThinkingLevel();
                 const thinkColor = THINKING_LEVEL_COLORS[level] ?? "thinkingText";
