@@ -182,13 +182,25 @@ function freshRuntimeOwners() {
   assert.equal(r.uiCalls.filter((c) => c.method === "setFooter").length, 1);
   assert.equal(r.uiCalls.filter((c) => c.method === "setWidget").length, 1);
 
-  // Session replacement (reason "new") must NOT re-run factories or duplicate handlers.
-  await r.emit("session_shutdown", { type: "session_shutdown", reason: "new" }, ctx);
-  await r.emit("session_start", { type: "session_start", reason: "new" }, ctx);
-  assert.equal(r.countHandler("message_end"), 1, "still one message_end handler after /new");
-  assert.equal(r.commands.size, 1);
+  // Pi replaces the extension runtime on session replacement (/new, /resume,
+  // /fork) and /reload: it emits session_shutdown on the old runner, runs
+  // factories again on a fresh runner, then emits session_start on the new one.
+  // Host UI resets footer/header in between, so the new runner must reinstall them.
+  for (const reason of ["new", "resume", "fork", "reload"] as const) {
+    await r.emit("session_shutdown", { type: "session_shutdown", reason }, ctx);
+    const replacement = makeMockRunner(`after-${reason}`);
+    fullEntry(replacement.pi);
+    titlePart(replacement.pi);
+    assert.equal(replacement.countHandler("message_end"), 1, `handlers rebind once on new runner after ${reason}`);
+    assert.equal(replacement.commands.size, 1, `/statusline registered once after ${reason}`);
+    replacement.clearUiCalls();
+    await replacement.emit("session_start", { type: "session_start", reason }, replacement.makeCtx(true));
+    assert.equal(replacement.uiCalls.filter((c) => c.method === "setFooter").length, 1, `footer slots reinstalled after ${reason}`);
+    assert.equal(replacement.uiCalls.filter((c) => c.method === "setWidget").length, 1, `header widget reinstalled after ${reason}`);
+    await replacement.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+  }
 
-  // Reload clears owners so a fresh runner's factories bind on the new runner.
+  // Also reload clears owners so a fresh runner's factories bind on the new runner.
   await r.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, ctx);
   const next = makeMockRunner("after-reload");
   fullEntry(next.pi);

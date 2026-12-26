@@ -5,11 +5,12 @@
  * (`status/parts/*.ts`) all compose the feature initializers below.
  *
  * Each feature is registered at most once per extension runner lifetime:
- * `owners` lives on a global singleton and is reset on session_shutdown with
- * reason "reload" (or "quit"), which is exactly when Pi re-runs extension
- * factories. Session replacements ("new", "resume", "fork") keep `owners` and
- * re-run the already-registered session_start handlers, matching Pi's runner
- * lifecycle and preventing duplicate timers, watchers, or event handlers.
+ * `owners` lives on a global singleton and is reset on every session_shutdown.
+ * Pi tears down the extension runtime and re-runs extension factories on a
+ * fresh runner for "reload" as well as session replacements ("new", "resume",
+ * "fork"), while host UI teardown resets the footer and header widgets. Only
+ * `quit` does not re-run factories. Clearing `owners` on shutdown lets the new
+ * runner's factories bind their handlers without double-registering on one.
  *
  * `pi.events` subscriptions are tracked and disposed by Pi's ExtensionRuntime
  * on reload, and all long-lived timers/watchers are cleaned up on every
@@ -181,9 +182,9 @@ export function getStatusRuntime(): StatusRuntime {
 function bindRuntimeLifecycle(pi: ExtensionAPI, rt: StatusRuntime): void {
   if (rt.lifecycleBound) return;
   rt.lifecycleBound = true;
-  pi.on("session_shutdown", (event) => {
-    if (event.reason !== "reload" && event.reason !== "quit") return;
-    // Factories re-run after reload; allow features to bind on the new runner.
+  pi.on("session_shutdown", () => {
+    // Factories re-run on a fresh runner after reload and session replacement
+    // (new/resume/fork); allow features to bind on that new runner.
     // Clean up state synchronously here so late async handlers never see stale flags.
     const { state } = rt;
     state.isWorking = false;
