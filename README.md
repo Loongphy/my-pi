@@ -42,24 +42,7 @@ Only this package:
 pi update https://github.com/Loongphy/my-pi
 ```
 
-### Choose which extensions load
-
-`pi install` loads every entry in the package manifest by default. Every top-level plugin is its own entry, so you can narrow what loads from an installed package in `~/.pi/agent/settings.json` (or toggle entries interactively with `pi config`):
-
-Exclude specific plugins and keep the rest:
-
-```json
-{
-  "packages": [
-    {
-      "source": "https://github.com/Loongphy/my-pi",
-      "extensions": ["-429-retry.ts"]
-    }
-  ]
-}
-```
-
-## status/index.ts
+## status
 
 A status bar suite, loaded globally as a full package by default (`"./status/"` in the manifest resolves to `status/index.ts`):
 
