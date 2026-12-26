@@ -59,19 +59,6 @@ Exclude specific plugins and keep the rest:
 }
 ```
 
-Or list only the files you want (this applies to all of the package's extensions, not just the ones mentioned):
-
-```json
-{
-  "packages": [
-    {
-      "source": "https://github.com/Loongphy/my-pi",
-      "extensions": ["status/parts/header.ts", "bash-default-timeout.ts"]
-    }
-  ]
-}
-```
-
 ## status/index.ts
 
 A status bar suite, loaded globally as a full package by default (`"./status/"` in the manifest resolves to `status/index.ts`):
