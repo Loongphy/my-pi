@@ -78,6 +78,7 @@ interface TurnStep {
 	kind: "text" | "thinking" | "tool" | "toolResult";
 	text?: string; // text body (assistant reply) or thinking content
 	toolName?: string;
+	toolCallId?: string;
 	argsSummary?: string;
 	/** Full tool result text (capped); shown in the step detail view. */
 	resultText?: string;
@@ -128,6 +129,7 @@ function collectHistory(entries: readonly { type: string; id: string; timestamp:
 			role?: string;
 			content?: unknown;
 			toolName?: string;
+			toolCallId?: string;
 			isError?: boolean;
 		};
 		if (msg.role === "user") {
@@ -142,7 +144,7 @@ function collectHistory(entries: readonly { type: string; id: string; timestamp:
 			}
 		} else if (msg.role === "assistant") {
 			const parts = Array.isArray(msg.content) ? msg.content : [];
-			for (const p of parts as Array<{ type?: string; text?: string; thinking?: string; name?: string; arguments?: unknown }>) {
+			for (const p of parts as Array<{ type?: string; text?: string; thinking?: string; name?: string; id?: string; arguments?: unknown }>) {
 				if (p?.type === "text" && typeof p.text === "string") {
 					if (p.text.trim()) {
 						turn.push({ kind: "text", text: p.text });
@@ -151,7 +153,12 @@ function collectHistory(entries: readonly { type: string; id: string; timestamp:
 				} else if (p?.type === "thinking" && typeof p.thinking === "string") {
 					if (p.thinking.trim()) turn.push({ kind: "thinking", text: p.thinking });
 				} else if (p?.type === "toolCall" && p.name) {
-					turn.push({ kind: "tool", toolName: p.name, argsSummary: summarizeArgs(p.name, p.arguments) });
+					turn.push({
+						kind: "tool",
+						toolName: p.name,
+						toolCallId: typeof p.id === "string" ? p.id : undefined,
+						argsSummary: summarizeArgs(p.name, p.arguments),
+					});
 				}
 			}
 		} else if (msg.role === "toolResult") {
@@ -159,6 +166,7 @@ function collectHistory(entries: readonly { type: string; id: string; timestamp:
 			turn.push({
 				kind: "toolResult",
 				toolName: msg.toolName,
+				toolCallId: typeof msg.toolCallId === "string" ? msg.toolCallId : undefined,
 				resultText: t.slice(0, MAX_RESULT_CHARS),
 				isError: msg.isError,
 			});
@@ -604,15 +612,24 @@ class WorkbenchComponent implements ComponentLike {
 		const h = this.history[this.selected];
 		if (!h) return [{ kind: "user" }];
 		const rows: OverviewRow[] = [{ kind: "user" }];
-		let lastTool: OverviewRow | null = null;
+		const pendingTools = new Map<string, OverviewRow>();
 		for (const step of h.turn) {
+			const id = step.toolCallId;
 			if (step.kind === "toolResult") {
-				if (lastTool && !lastTool.result) lastTool.result = step;
+				// A parallel batch can emit several calls before any results arrive.
+				// Never infer a result's owner from its position or the tool name.
+				if (id) {
+					const row = pendingTools.get(id);
+					if (row) {
+						row.result = step;
+						pendingTools.delete(id);
+					}
+				}
 				continue;
 			}
 			const row: OverviewRow = { kind: step.kind, step };
 			rows.push(row);
-			lastTool = step.kind === "tool" ? row : null;
+			if (step.kind === "tool" && id) pendingTools.set(id, row);
 		}
 		return rows;
 	}
